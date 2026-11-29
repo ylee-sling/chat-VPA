@@ -63,18 +63,18 @@ check of LiteRT-LM's GPU backend, whose speculative decoding did not keep the mo
 (`bash scripts/ncp/e1_p2.sh`, run: undecided) and timing runs (`bash scripts/ncp/e1_step1.sh`, run); then, in one
 run (`bash scripts/ncp/e1_step1.sh a2`, run), the model's own greedy rollouts on English prompts and the first
 trained arm by Step 0's rules, A2: Google's drafter distilled on those rollouts, measured beside it. Now A3, a
-drafter that decides one latent code per block and drafts the block in one call: its control A3-0 is training
-(`bash scripts/ncp/e1_step1.sh a3 add`, running), and beside it, without the GPU, P3 read what LiteRT-LM's model
-file holds (`bash scripts/ncp/e1_p3.sh`, run: its drafter is not Google's Transformers drafter quantised). Built for
-what follows (Section 11.13): A3-0's speed through A3's own decoding loop (`bash scripts/ncp/e1_step1.sh
-a3-measure`), A3-oracle with the oracle gate (`a3-oracle`), A3 itself if the gate allows it (`a3-predict`), and a
-drafter's weights written into a copy of LiteRT-LM's file to measure it in that runtime (`bash scripts/ncp/e1_p3.sh
-route`, then `engine`). B1, E0's Block-DFM as a drafter the model
-verifies, which Step 0's bridge admitted (E0's checkpoints, unchanged, yield 2.6 tokens per backbone pass on
-MBPP code), waits for the author's sign-off after A2 and A3. Before any product claim the LiteRT-LM measurement
-runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash scripts/ncp/e1_step0.sh`) measured
-the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the ceiling that the cost of a pass sets
-for any drafter, and E0's checkpoints as verified block drafters.
+drafter that decides one latent code per block and drafts the block in one call. Its control A3-0 is trained: it
+accepts fewer tokens per cycle than Google's drafter and A2, and pays for one drafter call instead of several
+(Section 11.14; its speed is next: `a3-measure`). Beside it P3 read LiteRT-LM's model file (`bash
+scripts/ncp/e1_p3.sh`): its drafter is a relative of Google's Transformers drafter, not that drafter quantised, and
+a drafter's weights can be written into a copy of the file in place (`route`). Next, in the author's order
+(`bash scripts/ncp/e1_queue.sh`): the engine test of those copies in LiteRT-LM, A3-0's speed through A3's own
+decoding loop, and A3-oracle with the oracle gate; A3 itself only if the gate allows it (`a3-predict`). B1, E0's
+Block-DFM as a drafter the model verifies, which Step 0's bridge admitted (E0's checkpoints, unchanged, yield 2.6
+tokens per backbone pass on MBPP code), waits for the author's sign-off after A2 and A3. Before any product claim
+the LiteRT-LM measurement runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
+scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
+ceiling that the cost of a pass sets for any drafter, and E0's checkpoints as verified block drafters.
 
 E0's record: its pre-registration, the checks before the run, the decisions and the result are in
 [`docs/e0.md`](docs/e0.md). What the preprint draft is known to get wrong is listed in

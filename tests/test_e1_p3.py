@@ -9,6 +9,9 @@ run on a stand-in file is in docs/e1.md, Section 11.13."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -129,11 +132,14 @@ def _rms(g, x, w, minus_one=False):
     return g.op("MUL", normed, w)
 
 
-def _drafter_graph(activated_second=(), scalar_layers=(0, 1, 2, 3)):
+def _drafter_graph(activated_second=(), scalar_layers=(0, 1, 2, 3), scalars="argument", scalar_on="output"):
     """Google's drafter as the roles of route (a) see it: the input projection, four KV-shared layers (three
     sliding ones whose query norms share one buffer, one full), the final norm, the output projection and the
     output embedding as a composite. Every vector is a ``jax2tf_arg_*``; the input norms are stored minus one, the
-    others as they are. In the layers of ``activated_second`` the second gating matrix is the activated one."""
+    others as they are. In the layers of ``activated_second`` the second gating matrix is the activated one. A
+    layer's scalar is an argument of one element or (``scalars="google"``) a constant named as Google's file names
+    it, one value broadcast to [1, 1, 8]; it multiplies the layer's output, as Transformers' ``layer_scalar`` does,
+    or (``scalar_on="skip"``) only the skip side of the feed-forward sum."""
     g = _Graph()
     n = iter(range(100))
     arg = lambda shape: g.const(f"jax2tf_arg_{next(n)}/ReadVariableOp", shape)  # noqa: E731
@@ -157,9 +163,18 @@ def _drafter_graph(activated_second=(), scalar_layers=(0, 1, 2, 3)):
             first, second = second, first
         down = g.op("FULLY_CONNECTED", g.op("MUL", g.op("GELU", first), second),
                     mat(f"layer_{layer}/mlp/linear/btf,fd->btd/dot_general", [8, 16]))
-        h = g.op("ADD", h, _rms(g, down, arg([8])))
+        branch = _rms(g, down, arg([8]))
+        scalar = None
         if layer in scalar_layers:
-            h = g.op("MUL", h, arg([1]))
+            scalar = (arg([1]) if scalars == "argument" else g.const(
+                f"layer_{layer}/post_qkv/_maybe_apply_skip_scale/broadcast_in_dim", [1, 1, 8],
+                values=[0.5 + layer] * 8))
+        if scalar is not None and scalar_on == "skip":
+            h = g.op("ADD", g.op("MUL", h, scalar), branch)
+        else:
+            h = g.op("ADD", h, branch)
+            if scalar is not None:
+                h = g.op("MUL", h, scalar)
     x = _rms(g, h, arg([8]))
     g.op("FULLY_CONNECTED", x, mat("mtp/mtp_post_proj/btd,dm->btm/dot_general", [12, 8]))
     g.op("STABLEHLO_COMPOSITE", x, mat("decode_softmax/decode/composite", [40, 8]), composite="odml.decode_softmax")
@@ -209,8 +224,10 @@ def test_every_weight_of_a_drafter_built_by_hand_gets_its_role():
     # The query norms of the three sliding layers are one tensor read three times; the full layer's is its own.
     tensors = {layer: roles[("q_norm", layer)]["tensor"] for layer in range(4)}
     assert tensors[0] == tensors[1] == tensors[2] != tensors[3]
-    # Each argument is placed once per reader: 4 layers x 6 + the final norm, minus the two re-reads of q_norm.
-    assert len(result["normalising"]) == 4 * 6 + 1
+    # Each vector is considered once per reader (4 layers x 5 and the final norm), each scalar once.
+    assert len(result["normalising"]) == 4 * 5 + 1 and len(result["scalars"]) == 4
+    assert roles[("layer_scalar", 1)]["why"] == "after down1, before q2"
+    assert roles[("layer_scalar", 3)]["why"] == "after down3, before post_projection"
     # In a layer whose second gating matrix is the activated one, that one is the gate.
     other = rt.assign_roles(_drafter_graph(activated_second=(1,)).plain(), {})
     swapped = _roles(other)
@@ -267,8 +284,86 @@ def test_what_does_not_fit_is_left_unresolved():
     g = _drafter_graph()
     g.op("MUL", g.tensor(), g.const("jax2tf_arg_98", [8]))
     result = rt.assign_roles(g.plain(), {})
-    assert {u["why"] for u in result["unresolved"]} == {"before output: 3 vectors and 1 scalars where 2 and at most 1 "
-                                                        "are expected"}
+    assert {u["why"] for u in result["unresolved"]} == {"before output: 3 vectors where 2 are expected"}
+    assert ("layer_scalar", 3) in _roles(result)                         # the scalars are placed on their own
+
+
+def test_googles_skip_scales_are_the_layers_scalars_where_they_multiply_a_layers_output():
+    g = _drafter_graph(scalars="google")
+    plain = g.plain()
+    result = rt.assign_roles(plain, {})
+    assert result["unresolved"] == []
+    roles = _roles(result)
+    for layer in range(4):
+        p = roles[("layer_scalar", layer)]
+        assert (p["kind"], p["convention"], p["source"]) == ("scalar", "as is", f"model.layers.{layer}.layer_scalar")
+        assert g.constants[p["tensor"]]["values"] == [0.5 + layer] * 8      # each layer's own constant
+    # They are not arguments, and a patch must still write them: the mapping lists them and broadcasts the source.
+    weights = [{"buffer": c["buffer"], "name": c["name"], "short": c["name"], "shape": c["shape"], "type": c["type"],
+                "quantised": c["quantised"], "argument": c["name"].startswith("jax2tf"), "position": t}
+               for t, c in sorted(g.constants.items())
+               if c["type"] == "INT4" or c["name"].startswith("jax2tf") or "skip_scale" in c["name"]]
+    reference = {p["source"]: np.full((1,), 2.0 + p["layer"]) if p["kind"] == "scalar"
+                 else np.ones(g.constants[p["tensor"]]["shape"]) for p in result["placed"]}
+    out = rt.mapping_for(weights, [result], {0: plain}, reference)
+    assert out["problems"] == []
+    scalar_buffers = {roles[("layer_scalar", k)]["buffer"] for k in range(4)}
+    assert scalar_buffers <= set(out["required"])
+    rows = {m["buffer"]: m["sources"][0] for m in out["mapping"]}
+    assert all(rows[b]["layout"] == "broadcast" for b in scalar_buffers)
+    assert rt.transformed(reference["model.layers.2.layer_scalar"], "broadcast", "as is", [1, 1, 8]).tolist() == [
+        [[4.0] * 8]]
+    with pytest.raises(ValueError, match="not one scalar"):
+        rt.transformed(np.ones(3), "broadcast", "as is", [1, 1, 8])
+    # Without the drafter's scalar the buffer is a problem, and a plan refuses the mapping that leaves it out.
+    del reference["model.layers.2.layer_scalar"]
+    worse = rt.mapping_for(weights, [result], {0: plain}, reference)
+    assert any("model.layers.2.layer_scalar is not among" in p["why"] for p in worse["problems"])
+    assert len(worse["mapping"]) == len(out["mapping"]) - 1
+
+
+def test_a_scalar_elsewhere_on_the_residual_stream_is_not_placed():
+    # On the skip side of the feed-forward sum only: its product is read by the sum alone.
+    result = rt.assign_roles(_drafter_graph(scalars="google", scalar_on="skip").plain(), {})
+    whys = [u["why"] for u in result["unresolved"]]
+    assert len(whys) == 4 and all("its product is read only by a sum" in w for w in whys)
+    roles = _roles(result)
+    assert not any(role == "layer_scalar" for role, _ in roles)
+    for layer in range(4):                                               # the norms are placed all the same
+        assert ("post_feedforward_layernorm", layer) in roles and ("input_layernorm", layer) in roles
+    # Elements that differ are no scalar.
+    g = _drafter_graph(scalars="google")
+    scalar = next(t for t, c in g.constants.items() if "layer_1/post_qkv" in c["name"])
+    g.constants[scalar]["values"] = [1.5] * 7 + [1.25]
+    result = rt.assign_roles(g.plain(), {})
+    assert [u["why"] for u in result["unresolved"]] == [
+        "a scalar on the residual stream (after down1, before q2): its elements are not all equal: not one scalar"]
+    assert ("layer_scalar", 0) in _roles(result) and ("layer_scalar", 1) not in _roles(result)
+
+
+def test_a_buffer_with_a_reader_that_was_not_understood_is_not_written():
+    # One skip scale read twice: once on the layer's output (placed) and once on the skip side of a sum.
+    g = _drafter_graph(scalars="google")
+    scalar = next(t for t, c in g.constants.items() if "layer_1/post_qkv" in c["name"])
+    add = next(i for i, op in enumerate(g.ops) if op["kind"] == "MUL" and scalar in op["inputs"]) - 1
+    assert g.ops[add]["kind"] == "ADD"                                    # layer 1's feed-forward sum
+    skip, scaled = g.ops[add]["inputs"][0], g.tensor()
+    g.ops[add]["inputs"][0] = scaled
+    g.ops.insert(add, {"kind": "MUL", "inputs": [skip, scalar], "outputs": [scaled], "composite": None,
+                       "body": None})
+    plain = g.plain()
+    result = rt.assign_roles(plain, {})
+    assert ("layer_scalar", 1) in _roles(result) and len(result["unresolved"]) == 1
+    weights = [{"buffer": c["buffer"], "name": c["name"], "short": c["name"], "shape": c["shape"], "type": c["type"],
+                "quantised": c["quantised"], "argument": c["name"].startswith("jax2tf"), "position": t}
+               for t, c in sorted(g.constants.items())
+               if c["type"] == "INT4" or c["name"].startswith("jax2tf") or "skip_scale" in c["name"]]
+    reference = {p["source"]: np.ones((1,)) if p["kind"] == "scalar" else np.ones(g.constants[p["tensor"]]["shape"])
+                 for p in result["placed"]}
+    out = rt.mapping_for(weights, [result], {0: plain}, reference)
+    buffer = g.constants[scalar]["buffer"]
+    assert buffer in out["required"] and buffer not in {m["buffer"] for m in out["mapping"]}
+    assert any("unresolved at another" in p["why"] for p in out["problems"])
 
 
 def test_a_one_broadcast_to_the_vectors_length_still_means_minus_one():
@@ -365,6 +460,9 @@ def test_the_plan_writes_every_tensors_scales_and_refuses_what_it_must():
         np.float32).tolist()
     assert rows[0]["quantisation_error"] == pytest.approx(rt._relative(
         integers.reshape(4, 6) * scales[:, None].astype(np.float64), a))
+    # A float weight must fill its buffer exactly.
+    with pytest.raises(ValueError, match="24 bytes to write where the file has 20"):
+        rt._plan([w, {**norm, "bytes": 20}], mapping, reference, "refuse")
     # A buffer the mapping must write but leaves out; a shared buffer whose sources differ.
     with pytest.raises(ValueError, match="leaves 1 of the 2"):
         rt._plan([w, norm], {**mapping, "mapping": mapping["mapping"][:1]}, reference, "refuse")
@@ -376,3 +474,124 @@ def test_the_plan_writes_every_tensors_scales_and_refuses_what_it_must():
     assert np.frombuffer(dict(writes)[300], np.float32).tolist() == mean.tolist()
     assert rows[1]["shared_spread"] == pytest.approx(rt._relative(reference["m.n1"] - 1, mean.astype(np.float64)),
                                                      rel=1e-6)
+
+
+def test_the_least_squared_error_rule_is_an_explicit_search():
+    rng = np.random.default_rng(4)
+    values = rng.standard_t(3, size=(5, 40))                             # heavy tails: clipping pays
+    values[4] = 0.0
+    for dimension in (0, 1):
+        integers, scales = rt.quantise(values, "INT4", dimension, "mse")
+        integers = integers.reshape(values.shape)
+        assert integers.min() >= -8 and integers.max() <= 7
+        plain, plain_scales = rt.quantise(values, "INT4", dimension)
+        plain = plain.reshape(values.shape)
+        for c in range(values.shape[dimension]):
+            channel = np.take(values, c, axis=dimension)
+            top = np.abs(channel).max() / 7 or 1.0
+            best = None
+            for factor in rt.MSE_FACTORS:
+                scale = np.float32(top * factor)
+                q = np.clip(np.rint(channel / np.float64(scale)), -8, 7)
+                error = float(np.square(q * np.float64(scale) - channel).sum())
+                if best is None or error < best[0]:
+                    best = (error, scale, q)
+            assert scales[c] == best[1]
+            assert np.take(integers, c, axis=dimension).tolist() == best[2].astype(int).tolist()
+            before = np.square(np.take(plain, c, axis=dimension) * np.float64(plain_scales[c]) - channel).sum()
+            assert best[0] <= before + 1e-12                             # never worse than max-abs
+    rows = rt.quantise(values, "INT4", 0, "mse")
+    assert (rows[1][:4] < rt.quantise(values, "INT4", 0)[1][:4]).any()   # some channel is clipped
+    assert rows[1][4] == 1.0 and not rows[0].reshape(5, 40)[4].any()     # a channel of zeros
+    with pytest.raises(ValueError, match="no quantisation rule"):
+        rt.quantise(values, "INT4", 0, "octav")
+
+
+def test_the_plans_four_bit_rule_and_its_control():
+    rng = np.random.default_rng(5)
+    table = _weight(7, (6, 4), "INT4", positions=(100,))
+    other = _weight(8, (4, 6), "INT8", positions=(200,))
+    other["position"] = 50
+    reference = {"model.embed_tokens.weight": rng.standard_t(3, size=(6, 4)), "m.o": rng.normal(size=(4, 6))}
+    mapping = {"required": [7, 8], "mapping": [
+        {"buffer": 7, "short": "w7", "position": 0, "sources": [{
+            "source": "model.embed_tokens.weight", "role": "embedding", "layout": "as is", "convention": "as is"}]},
+        {"buffer": 8, "short": "w8", "position": 50, "sources": [{
+            "source": "m.o", "role": "o", "layout": "as is", "convention": "as is"}]}]}
+    writes, rows = rt._plan([table, other], mapping, reference, "refuse", "mse")
+    integers, scales = rt.quantise(reference["model.embed_tokens.weight"], "INT4", 0, "mse")
+    assert dict(writes)[0] == rt.encode_integers(integers, "INT4", 12) and dict(writes)[100] == scales.tobytes()
+    eight, eight_scales = rt.quantise(reference["m.o"], "INT8", 0)       # 8 bits stay max-abs
+    assert dict(writes)[50] == rt.encode_integers(eight, "INT8", 24) and dict(writes)[200] == eight_scales.tobytes()
+    assert (rows[0]["rule"], rows[1]["rule"]) == ("mse", "maxabs")
+    assert rows[0]["quantisation_error"] <= rows[0]["maxabs_error"] and "maxabs_error" not in rows[1]
+    # The control: row i of the output table takes row i - 1's values; nothing else changes.
+    shifted, rows = rt._plan([table, other], mapping, reference, "refuse", "mse", control=True)
+    rolled = np.concatenate([reference["model.embed_tokens.weight"][-1:], reference["model.embed_tokens.weight"][:-1]])
+    integers, scales = rt.quantise(rolled, "INT4", 0, "mse")
+    assert dict(shifted)[0] == rt.encode_integers(integers, "INT4", 12) and dict(shifted)[100] == scales.tobytes()
+    assert dict(shifted)[50] == dict(writes)[50] and [r["shifted"] for r in rows] == [True, False]
+    with pytest.raises(ValueError, match="the mapping places none"):
+        rt._plan([other], {"required": [8], "mapping": mapping["mapping"][1:]}, reference, "refuse", "mse", True)
+    # A mapping of another version is refused before anything is read.
+    with pytest.raises(ValueError, match="version 1, not 2"):
+        rt.patch(Path("nowhere.litertlm"), Path("copy.litertlm"), Path("weights"), {"version": 1})
+
+
+def _engine_dir(path, on_seconds, off_text=None, failed=None):
+    """A run of e1_litert.py written by hand: 3 prompts of 100 tokens, off at 10 s each, on at ``on_seconds``."""
+    path.mkdir(parents=True)
+    with open(path / "samples.jsonl", "w", encoding="utf-8") as handle:
+        for k, prompt in enumerate("abc"):
+            text = (off_text or {}).get(prompt, f"answer {prompt}")
+            modes = [("off", 10.0)] + ([("on", on_seconds[k])] if on_seconds else [])
+            for mode, seconds in modes:
+                handle.write(json.dumps({"id": prompt, "mode": mode, "text": text, "decode_tokens": 100,
+                                         "decode_tokens_per_second": 100 / seconds}) + "\n")
+    (path / "summary.json").write_text(json.dumps({
+        "environment": {"runtime": "LiteRT-LM 0.20.0", "backend": "cpu", "cpu_threads": 4},
+        "model": {"sha256": path.name}, "failed": failed or {}}))
+    return path
+
+
+def test_the_engine_tests_reading_by_hand(tmp_path):
+    runs = {"google": _engine_dir(tmp_path / "google", [9.0, 10.0, 11.0]),
+            "a1": _engine_dir(tmp_path / "a1", [12.0, 12.0, 12.0]),
+            "a2": _engine_dir(tmp_path / "a2", [10.0, 10.0, 10.0], off_text={"b": "another answer"}),
+            "control": _engine_dir(tmp_path / "control", [20.0, 20.0, 20.0]),
+            "broken": _engine_dir(tmp_path / "broken", None, failed={"on": "no drafter"})}
+    r = rt.read_engine(runs, resamples=400)
+    assert r["prompts"] == 3 and r["without_on"] == {"broken": "no drafter"}
+    files = r["files"]
+    assert files["google"]["s"]["point"] == pytest.approx(1.0) and files["a1"]["s"]["point"] == pytest.approx(10 / 12)
+    assert files["control"]["s"]["point"] == pytest.approx(0.5) and files["a1"]["on_tokens_per_second"] == \
+        pytest.approx(100 / 12)
+    ratios = {(x["rule"], x["numerator"], x["denominator"]): x for x in r["ratios"]}
+    e2 = ratios[("E2", "control", "google")]
+    assert e2["ratio"]["point"] == pytest.approx(0.5) and e2["ratio"]["high"] < 1 and "runs the patched" in e2["reading"]
+    e3 = ratios[("E3", "a2", "a1")]
+    assert e3["ratio"] == {"point": pytest.approx(1.2), "low": pytest.approx(1.2), "high": pytest.approx(1.2)}
+    assert e3["reading"] == "a2's copy pays over a1's clearly"
+    assert ratios[("E4", "a1", "google")]["ratio"]["point"] == pytest.approx(10 / 12)
+    # Tokens per round: s over the control's s (the control's rounds yield one token each).
+    assert r["tokens_per_round"]["google"]["point"] == pytest.approx(2.0)
+    assert r["tokens_per_round"]["a1"]["point"] == pytest.approx((10 / 12) / 0.5) and "control" not in \
+        r["tokens_per_round"]
+    # E1: on is off's text in every file, but a2's off is not the reference's on one prompt.
+    assert files["a2"]["on_same_text_as_off"] == 3 and files["a2"]["off_same_text_as_reference"] == 2
+    assert r["e1"]["reading"] == "NOT exact everywhere: a2 (3 of 3 on = off, 2 of 3 off = the reference's)"
+    text = rt.render_engine(r)
+    assert "| control | 10.0 | 5.0 | 0.500 [0.500, 0.500] | 3 of 3 | 3 of 3 | 1 (assumed) |" in text
+    assert "broken: speculative decoding could not start (no drafter)" in text
+    assert r["e2"] == "holds" and "E2 " not in text.split("- E2:")[1].split("\n", 1)[1]
+    # Without the control there is no E2 and no tokens per round; the reference is needed.
+    fewer = rt.read_engine({k: runs[k] for k in ("google", "a1", "a2")}, resamples=200)
+    assert fewer["tokens_per_round"] == {} and [x["rule"] for x in fewer["ratios"]] == ["E3", "E4", "E4"]
+    assert "- E2 not checked: no run of the control; E3 and E4 stand without it." in rt.render_engine(fewer)
+    # A control that is as fast as Google's file: the patched bytes are not shown to run, and nothing else is read.
+    idle = dict(runs, control=_engine_dir(tmp_path / "idle", [9.0, 10.0, 11.0]))
+    unread = rt.read_engine(idle, resamples=200)
+    assert unread["e2"] == "does not hold"
+    assert "- E2 does not hold: by the rule, E3 and E4 are not read." in rt.render_engine(unread)
+    with pytest.raises(ValueError, match="needs the run of the reference"):
+        rt.read_engine({"a1": runs["a1"]})

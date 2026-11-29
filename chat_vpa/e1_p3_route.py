@@ -10,6 +10,9 @@ without torch (``litert-lm-builder``, a dependency of ``litert-lm``, carries the
     python -m chat_vpa.e1_p3_route patch --model FILE --null --out runs/e1-p3/route/null/FILE_NAME
     python -m chat_vpa.e1_p3_route patch --model FILE --weights DRAFTER_DIR --mapping .../relate/mapping.json \\
         --out runs/e1-p3/a2/FILE_NAME
+    python -m chat_vpa.e1_p3_route patch ... --weights A1_DIR --control --out runs/e1-p3/control/FILE_NAME
+    python -m chat_vpa.e1_p3_route read-engine --run google=DIR --run a1=DIR --run a2=DIR --run control=DIR \\
+        --out runs/e1-p3/engine
     python -m chat_vpa.e1_p3_route compare --a FILE --b FILE --out runs/e1-p3/route/compare
 
 **The drafter's weights** are the buffers of the drafter section that hold bytes in it: quantised matrices (4- and
@@ -41,7 +44,12 @@ nearest matrix the wrong one), in execution order within its group:
                                    value upstream, a norm is that matrix's: a prefill graph's last layer writes
                                    only its keys and values)
 
-A group with more or fewer constants than its row lists is not placed (*unresolved*). How a vector is stored is
+A group with more or fewer vectors than its row lists is not placed (*unresolved*). **A scalar on the residual
+stream** (an argument of one element, or a constant whose name holds ``skip_scale``, Google's name, with all its
+elements equal) is Transformers' ``layer_scalar`` of layer L, a buffer of the checkpoint, where it multiplies the
+layer's output: a product that more than a sum reads, with the next layer's query (after the last layer: the
+output side) as the nearest matrix downstream. Anywhere else it is unresolved. One value fills the constant's
+shape (``broadcast``). How a vector is stored is
 read from the operator that uses it (past operators that only reshape, cast or dequantise it): a product (or the product inside a composite's decomposition) stores
 Transformers' weight as it is (``as is``); a sum with 1 before the product stores the weight minus one (``minus
 one``: Gemma's JAX normalisation multiplies by 1 + scale, Transformers' Gemma 4 by its weight). How a matrix is laid
@@ -51,23 +59,35 @@ A1's tensor of that role: the relative error ||x - a|| / ||a||, the cosine, the 
 row, per column and both, what quantising A1's own tensor the same way costs, the singular values against A1's
 (equal under any permutation of rows or columns), and for vectors the errors under each of the three conventions.
 They are evidence, never the rule. ``mapping.json`` lists, per buffer, every source and how it is written (a buffer
-with several sources is *shared*), and the buffers a patch must write: every quantised matrix, every argument and
-every normalisation's constant, placed or not.
+with several sources is *shared*), and the buffers a patch must write: every quantised matrix, every argument,
+every normalisation's constant and every scalar on the residual stream, placed or not. The report also lists the
+drafter's layer scalars, and every float constant that is left as it is, with its values.
 
 ``codec`` is the null test of the integer codec: every quantised weight is decoded to its integers and encoded
 again, and its bytes must come back unchanged (two 4-bit values per byte, the first in the low four bits). It also
-reports whether every tensor that reads a weight has the same scales, and the share of channels whose largest
-|integer| is the largest one (qmax: 7 or 127), which is what max-abs scales give.
+reports whether every tensor that reads a weight has the same scales, and how the file's scales sit on its
+integers: the share of channels whose largest |integer| is qmax (7 or 127; what max-abs scales give), of channels
+that hold -qmax - 1 or both ends of the range, and of all values on an end (what clipping scales give).
 
 ``patch`` copies the file and writes, at the same offsets: each mapped weight from ``--weights``' safetensors
-(transposed and shifted as the mapping says), quantised per channel along the file's quantised dimension with
-symmetric max-abs scales at the file's bit width (or written as float32); its scales into every tensor that reads
-it; and, if the drafter section's ``sha256`` item is the hash of its bytes, the section's new hash. A shared buffer
+(transposed, shifted or broadcast as the mapping says), quantised per channel along the file's quantised dimension
+at the file's bit width (or written as float32); its scales into every tensor that reads it; and, if the drafter
+section's ``sha256`` item is the hash of its bytes, the section's new hash. 8-bit weights get symmetric max-abs
+scales, the rule of Google's file (``codec``: every channel at 127, none at -128). 4-bit weights get ``--int4``:
+``mse`` (the default: integers in [-8, 7], the range Google's 4-bit weights use, and per channel the scale of
+``MSE_FACTORS`` times max-abs with the least squared error) or ``maxabs`` (integers in [-7, 7]). A shared buffer
 whose sources differ is refused (``--shared refuse``) or written with their mean (``--shared mean``), with the
-largest relative difference of a source from the mean reported. It refuses a mapping made for another file or one
-that leaves a buffer it must write out. It then checks that every byte outside the written ranges is the
-original's and that every tensor of a written weight decodes alike. ``--null`` writes the file's own integers and
-scales back: the copy must be the original byte for byte.
+largest relative difference of a source from the mean reported. It refuses a mapping of another version, one made
+for another file and one that leaves a buffer it must write out. It then checks that every byte outside the
+written ranges is the original's and that every tensor of a written weight decodes alike. ``--null`` writes the
+file's own integers and scales back: the copy must be the original byte for byte. ``--control`` writes the drafter
+with its output table shifted by one token: every draft is then the token after the drafter's choice, so the copy
+is a drafter of the same weights' statistics whose drafts are wrong. LiteRT-LM reports no acceptance, and the
+control gives the engine test its two anchors: that the engine runs the patched bytes, and what a round without an
+accepted draft costs.
+
+``read-engine`` reads the engine test (runs of ``e1_litert.py``, modes off and on, one per file) by the rules E1
+to E4 of docs/e1.md, Section 11.14 (``read_engine``).
 
 ``compare`` sets two files side by side: each section's bytes and items and, for the LLM metadata, its fields.
 """
@@ -103,10 +123,12 @@ from chat_vpa.e1_p3 import (
     section_table,
 )
 
-__all__ = ["ROLES", "assign_roles", "buffer_roles", "codec", "compare", "decode_integers", "encode_integers", "mapping_for",
-           "patch", "quantise", "read_graph", "relate", "role_of", "weights_of"]
+__all__ = ["ROLES", "assign_roles", "buffer_roles", "codec", "compare", "decode_integers", "encode_integers",
+           "mapping_for", "patch", "quantise", "read_engine", "read_graph", "relate", "role_of", "weights_of"]
 
 QMAX = {"INT4": 7, "INT8": 127, "INT16": 32_767}
+RULES = ("maxabs", "mse")
+MSE_FACTORS = tuple(round(1.0 - 0.025 * k, 3) for k in range(27))      # 1 down to 0.35 of the max-abs scale
 FLOATS = ("FLOAT32", "FLOAT16", "BFLOAT16")
 CONVENTIONS = {"as is": 0.0, "minus one": -1.0, "plus one": 1.0}   # what the file holds: a + shift
 # Google's names of the drafter's matrices (11.7): path segments that appear in a row in a tensor's name, the role.
@@ -125,6 +147,7 @@ INPUT_SIDE = ("start", "pre_projection", "embedding_lookup")
 ATTENTION_IN = ("q", "k", "v")
 MLP_IN = ("gate", "up", "gating1", "gating2")
 OUTPUT_SIDE = ("end", "post_projection", "embedding", "lm_head")
+TABLES = ("embedding", "embedding_lookup", "lm_head")          # the token table, whichever operator reads it
 WEIGHT_TRANSFORMS = ("DEQUANTIZE", "RESHAPE", "TRANSPOSE", "CAST", "SQUEEZE", "EXPAND_DIMS")
 SOURCES = {
     "pre_projection": "pre_projection.weight",
@@ -149,7 +172,11 @@ SOURCES = {
     "layer_scalar": "model.layers.{L}.layer_scalar",
     "norm": "model.norm.weight",
 }
+# Google's name of the scalar that multiplies a layer's output on the residual stream (Transformers' layer_scalar,
+# a buffer of the checkpoint): a path segment that holds this text.
+SKIP_SCALE = "skip_scale"
 NORM_MARKERS = ("RSQRT", "SQRT", "POW")
+MAPPING_VERSION = 2                # relate's mapping.json: 2 places the residual stream's scalars
 SMALL = 4_096                      # float32 constants up to this size carry their values (a broadcast 1, a scale)
 ACTIVATIONS = ("GELU", "TANH", "LOGISTIC")
 ARGUMENT = "jax2tf_arg_"
@@ -213,6 +240,10 @@ def role_of(name: str, patterns: Sequence[tuple[tuple[str, ...], str]] = ROLES) 
 
 def _is_argument(name: str) -> bool:
     return any(segment.startswith(ARGUMENT) for origin in _origins(name) for segment in origin)
+
+
+def _is_skip_scale(name: str) -> bool:
+    return any(SKIP_SCALE in segment for origin in _origins(name) for segment in origin)
 
 
 def _small_values(view: memoryview, model: Any, tensor: Any, kind: str) -> list[float] | None:
@@ -367,17 +398,45 @@ def _per_channel(values: np.ndarray, dimension: int) -> np.ndarray:
     return np.moveaxis(values, dimension, 0).reshape(values.shape[dimension], -1)
 
 
-def quantise(values: np.ndarray, kind: str, dimension: int) -> tuple[np.ndarray, np.ndarray]:
-    """Symmetric max-abs quantisation per channel along ``dimension``: (integers in the tensor's order, float32
-    scales); a channel of zeros gets the scale 1."""
+def quantise(values: np.ndarray, kind: str, dimension: int, rule: str = "maxabs"
+             ) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetric quantisation per channel along ``dimension``: (integers in the tensor's order, float32 scales).
+    ``maxabs``: a channel's scale is its largest |value| over qmax and its integers lie in [-qmax, qmax]; a channel
+    of zeros gets the scale 1. ``mse``: the integers may use the type's whole range [-qmax - 1, qmax], and the
+    scale is the one of MSE_FACTORS times the max-abs scale that leaves the least squared error (the first of
+    equals; the factor 1 is max-abs itself, so the error is never above max-abs's)."""
+    if rule not in RULES:
+        raise ValueError(f"no quantisation rule {rule!r}; one of {', '.join(RULES)}")
     qmax = QMAX[kind]
+    low = -qmax - 1 if rule == "mse" else -qmax
+    factors = MSE_FACTORS if rule == "mse" else (1.0,)
     values = np.asarray(values, dtype=np.float64)
     channels = _per_channel(values, dimension)
-    scales = (np.abs(channels).max(axis=1) / qmax).astype(np.float32)
-    scales = np.where(scales > 0, scales, np.float32(1.0)).astype(np.float32)
-    integers = np.clip(np.rint(channels / scales[:, None].astype(np.float64)), -qmax, qmax)
+    base = np.abs(channels).max(axis=1) / qmax
+    base = np.where(base > 0, base, 1.0)
+    count, width = channels.shape
+    scales = np.empty(count, dtype=np.float32)
+    integers = np.empty(channels.shape, dtype=np.int32)
+    step = max(1, (1 << 22) // max(width, 1))                   # about 4M values at a time
+    for start in range(0, count, step):
+        block = channels[start:start + step]
+        best_error = best_scale = best_integers = None
+        for factor in factors:
+            scale = (base[start:start + step] * factor).astype(np.float32)      # what the file will hold
+            wide = scale.astype(np.float64)[:, None]
+            q = np.clip(np.rint(block / wide), low, qmax)
+            error = np.square(q * wide - block).sum(axis=1)
+            if best_error is None:
+                best_error, best_scale, best_integers = error, scale, q
+                continue
+            better = error < best_error
+            best_error = np.where(better, error, best_error)
+            best_scale = np.where(better, scale, best_scale)
+            best_integers[better] = q[better]
+        scales[start:start + step] = best_scale
+        integers[start:start + step] = best_integers
     moved = integers.reshape(np.moveaxis(values, dimension, 0).shape)
-    return np.moveaxis(moved, 0, dimension).reshape(-1).astype(np.int32), scales
+    return np.moveaxis(moved, 0, dimension).reshape(-1), scales
 
 
 def _scale_shape(shape: Sequence[int], dimension: int, count: int) -> list[int]:
@@ -633,8 +692,8 @@ def assign_roles(graph: dict[str, Any], bodies: dict[int, dict[str, Any]],
     """Every weight's role in one graph (the module docstring), the matrices' roles by buffer (``buffer_roles``; by
     default from this graph's names): ``placed``, one row per (operator, constant) with its role, layer, source,
     kind and convention and why; ``unresolved``, the constants that could not be placed, with why;
-    ``normalising``, every normalisation's constant and argument considered; ``layers``, the count of each
-    per-layer role."""
+    ``normalising``, every normalisation's constant and vector argument considered; ``scalars``, every scalar on
+    the residual stream considered; ``layers``, the count of each per-layer role."""
     links = _links(graph)
     if roles is None:
         roles, _ = buffer_roles([graph, *bodies.values()])
@@ -679,6 +738,7 @@ def assign_roles(graph: dict[str, Any], bodies: dict[int, dict[str, Any]],
                        "source": _source(role, layer), "kind": "matrix", "convention": "as is", "why": "name"})
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     normalising: list[dict[str, Any]] = []
+    scalars: list[dict[str, Any]] = []
     named = {applied[i][1] for i in applied}
     for i, op in enumerate(graph["ops"]):
         if i in matrices:
@@ -690,6 +750,11 @@ def assign_roles(graph: dict[str, Any], bodies: dict[int, dict[str, Any]],
             size = int(np.prod(c["shape"])) if c["shape"] else 1
             argument = _is_argument(c["name"])
             user, read = _through_transforms(graph, i, t, links)
+            if (argument and size == 1) or _is_skip_scale(c["name"]):
+                values = c.get("values")
+                scalars.append({"tensor": t, "buffer": c["buffer"], "op": i, "user": user, "size": size,
+                                "uniform": size == 1 or (values is not None and len(set(values)) == 1)})
+                continue
             if not argument and (size == 1 or not _normalises(graph, user, read, bodies, links)):
                 continue
             down = _nearest(graph, i, matrices, True, links)
@@ -707,23 +772,18 @@ def assign_roles(graph: dict[str, Any], bodies: dict[int, dict[str, Any]],
     last = len(by_role.get("down", [])) - 1
     for side, members in sorted(groups.items(), key=lambda kv: min(m["op"] for m in kv[1])):
         members.sort(key=lambda m: m["op"])
-        vectors = [m for m in members if m["size"] > 1]
-        scalars = [m for m in members if m["size"] == 1]
         kind, layer = side
         expected: list[tuple[str, int | None]] = []
-        scalar_roles: list[tuple[str, int | None]] = []
         if kind == "attention" and layer == 0:
             expected = [("input_layernorm", 0)]
         elif kind == "attention":
             expected = [("post_feedforward_layernorm", layer - 1), ("input_layernorm", layer)]
-            scalar_roles = [("layer_scalar", layer - 1)]
         elif kind == "mlp":
             expected = [("post_attention_layernorm", layer), ("pre_feedforward_layernorm", layer)]
         elif kind == "output" and last >= 0:
             expected = [("post_feedforward_layernorm", last), ("norm", None)]
-            scalar_roles = [("layer_scalar", last)]
         elif kind == "o":                                          # the query (key, value) norms, by their matrix
-            for m in vectors:
+            for m in members:
                 up = _nearest(graph, m["op"], matrices, False, links)
                 upstream = matrices[up] if up is not None else ("start", None)
                 if upstream[0] in ATTENTION_IN and upstream[1] == layer:
@@ -731,21 +791,53 @@ def assign_roles(graph: dict[str, Any], bodies: dict[int, dict[str, Any]],
             if len(set(expected)) != len(expected):
                 expected = []
         why = f"before {kind}{'' if layer is None else layer}"
-        if not expected or len(vectors) != len(expected) or len(scalars) > len(scalar_roles):
+        if not expected or len(members) != len(expected):
             unresolved += [{"tensor": m["tensor"], "buffer": m["buffer"], "op": m["op"], "why": f"{why}: "
-                            f"{len(vectors)} vectors and {len(scalars)} scalars where {len(expected)} and at most "
-                            f"{len(scalar_roles)} are expected"} for m in members]
+                            f"{len(members)} vectors where {len(expected)} are expected"} for m in members]
             continue
-        for m, (role, at) in [*zip(vectors, expected, strict=True), *zip(scalars, scalar_roles, strict=False)]:
-            convention = m["convention"]
-            if m["size"] == 1 and convention == "unknown":
-                convention = "as is"
+        for m, (role, at) in zip(members, expected, strict=True):
             placed.append({"tensor": m["tensor"], "buffer": m["buffer"], "op": m["op"], "role": role, "layer": at,
-                           "source": _source(role, at), "kind": "vector" if m["size"] > 1 else "scalar",
-                           "convention": convention, "why": why})
+                           "source": _source(role, at), "kind": "vector", "convention": m["convention"],
+                           "why": why})
+    # A scalar on the residual stream is Transformers' layer_scalar of layer L where it multiplies what the next
+    # layer's input norm (or, after the last layer, the final norm) reads: a product whose result is read by more
+    # than a sum, with the next layer's query (or the output side) as the nearest matrix downstream.
+    _, consumers = links
+    taken: set[int] = set()
+    for m in sorted(scalars, key=lambda m: m["op"]):
+        user = graph["ops"][m["user"]]
+        up = _nearest(graph, m["user"], matrices, False, links)
+        down = _nearest(graph, m["user"], matrices, True, links)
+        above = matrices[up] if up is not None else ("start", None)
+        below = matrices[down] if down is not None else ("end", None)
+        m["where"] = (f"after {above[0]}{'' if above[1] is None else above[1]}, before "
+                      f"{below[0]}{'' if below[1] is None else below[1]}")
+        readers = [graph["ops"][c]["kind"] for t in user["outputs"] for c in consumers.get(t, [])]
+        layer = None
+        if below[0] in ATTENTION_IN and below[1] is not None and below[1] >= 1:
+            layer = below[1] - 1
+        elif below[0] in OUTPUT_SIDE and last >= 0:
+            layer = last
+        why = None
+        if not m["uniform"]:
+            why = "its elements are not all equal: not one scalar"
+        elif user["kind"] != "MUL":
+            why = f"it is read by {user['kind']}, not by a product"
+        elif layer is None or layer in taken:
+            why = "not where Transformers multiplies a layer's output by its layer_scalar"
+        elif readers and all(kind == "ADD" for kind in readers):
+            why = "its product is read only by a sum: it scales one side of a residual sum, not the layer's output"
+        if why:
+            unresolved.append({"tensor": m["tensor"], "buffer": m["buffer"], "op": m["op"],
+                               "why": f"a scalar on the residual stream ({m['where']}): {why}"})
+            continue
+        taken.add(layer)
+        placed.append({"tensor": m["tensor"], "buffer": m["buffer"], "op": m["op"], "role": "layer_scalar",
+                       "layer": layer, "source": _source("layer_scalar", layer), "kind": "scalar",
+                       "convention": "as is", "why": m["where"]})
     layers = {role: len(indices) for role, indices in by_role.items() if role in PER_LAYER}
     return {"subgraph": graph["index"], "placed": placed, "unresolved": unresolved, "normalising": normalising,
-            "layers": layers}
+            "scalars": scalars, "layers": layers}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -802,8 +894,13 @@ def _layout(file_shape: Sequence[int], source_shape: Sequence[int], reader: str 
 
 
 def transformed(values: np.ndarray, layout: str, convention: str, shape: Sequence[int]) -> np.ndarray:
-    """A source tensor as the file holds it (a vector or scalar takes the file's shape; a matrix must have it)."""
+    """A source tensor as the file holds it (a vector or scalar takes the file's shape; a matrix must have it; a
+    ``broadcast`` scalar fills it)."""
     out = np.asarray(values, dtype=np.float64)
+    if layout == "broadcast":
+        if out.size != 1:
+            raise ValueError(f"a source of {out.size} elements is not one scalar to broadcast")
+        return np.full(list(shape), float(out.reshape(-1)[0])) + CONVENTIONS[convention]
     if layout == "transposed":
         out = out.T
     if list(out.shape) != list(shape):
@@ -825,7 +922,7 @@ def mapping_for(weights: Sequence[dict[str, Any]], assignments: Sequence[dict[st
     per_graph: dict[int, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
     for result in assignments:
         graph = graphs[result["subgraph"]]
-        for m in result["normalising"]:
+        for m in [*result["normalising"], *result["scalars"]]:
             required.add(m["buffer"])
         for p in result["placed"]:
             buffer = p["buffer"]
@@ -841,8 +938,13 @@ def mapping_for(weights: Sequence[dict[str, Any]], assignments: Sequence[dict[st
                              "subgraph": result["subgraph"]})
     mapping = []
     written_to: dict[str, list[int]] = defaultdict(list)
+    unread = {u["buffer"] for result in assignments for u in result["unresolved"]}
     for buffer, sources in sorted(found.items(), key=lambda kv: by_buffer[kv[0]]["position"]):
         w = by_buffer[buffer]
+        if buffer in unread:                                      # one of its readers was not understood
+            problems.append({"buffer": buffer, "short": w["short"], "why": "placed by one operator that reads it "
+                             f"({', '.join(sources)}) and unresolved at another: not written"})
+            continue
         sets = list(per_graph[buffer].values())
         if any(not (a <= b or b <= a) for a in sets for b in sets):   # a subgraph that reads less is fine
             problems.append({"buffer": buffer, "short": w["short"], "why": "the subgraphs give it different roles: "
@@ -855,6 +957,8 @@ def mapping_for(weights: Sequence[dict[str, Any]], assignments: Sequence[dict[st
                 why = f"{source} is not among the drafter's weights"
             else:
                 layout = _layout(w["shape"], reference[source].shape, p["reader"])
+                if p["kind"] == "scalar" and reference[source].size == 1:
+                    layout = "broadcast" if int(np.prod(w["shape"] or [1])) > 1 else "as is"
                 if layout is None:
                     why = f"{source} has shape {list(reference[source].shape)}, the file {w['shape']}"
                 elif p["convention"] == "unknown":
@@ -888,7 +992,8 @@ def evidence_for(view: memoryview, weights: Sequence[dict[str, Any]], mapping: S
             continue
         for s in m["sources"]:
             a = transformed(reference[s["source"]], s["layout"], s["convention"], w["shape"])
-            row: dict[str, Any] = {"short": m["short"], "shape": w["shape"], "type": w["type"],
+            row: dict[str, Any] = {"buffer": m["buffer"], "short": m["short"], "shape": w["shape"],
+                                   "type": w["type"],
                                    "source": s["source"], "kind": s["kind"], "convention": s["convention"],
                                    "layout": s["layout"], "relative_error": _relative(x, a),
                                    "cosine": float((x * a).sum() / max(float(np.linalg.norm(x) * np.linalg.norm(a)),
@@ -906,8 +1011,29 @@ def evidence_for(view: memoryview, weights: Sequence[dict[str, Any]], mapping: S
             else:
                 plain = transformed(reference[s["source"]], s["layout"], "as is", w["shape"])
                 row["by_convention"] = {c: _relative(x, plain + shift) for c, shift in CONVENTIONS.items()}
+                if s["kind"] == "scalar":
+                    row["file_value"] = float(x.reshape(-1)[0])
+                    row["source_value"] = float(a.reshape(-1)[0])
+                    row["where"] = s["why"]
             out.append(row)
     return out
+
+
+def _described(view: memoryview, w: dict[str, Any]) -> dict[str, Any]:
+    """A weight for the report: its shape, type and readers, its values if it has at most 8, else their range and
+    whether they are all equal."""
+    row: dict[str, Any] = {"buffer": w["buffer"], "short": w["short"], "shape": w["shape"], "type": w["type"],
+                           "readers": w["readers"]}
+    try:
+        x = _dequantised(view, w).reshape(-1)
+    except ValueError as error:
+        row["problem"] = str(error)
+        return row
+    if x.size <= 8:
+        row["values"] = [float(v) for v in x]
+    else:
+        row.update(min=float(x.min()), max=float(x.max()), mean=float(x.mean()), all_equal=bool(np.all(x == x[0])))
+    return row
 
 
 def _reference(directory: Path) -> dict[str, np.ndarray]:
@@ -928,16 +1054,22 @@ def relate(model: Path, assistant: Path, patterns: Sequence[tuple[tuple[str, ...
         assignments = [assign_roles(graphs[s], graphs, roles) for s in analysed]
         result = mapping_for(weights, assignments, graphs, reference)
         evidence = evidence_for(view, weights, result["mapping"], reference)
-    placed = {m["buffer"] for m in result["mapping"]}
+        placed = {m["buffer"] for m in result["mapping"]}
+        constants = [_described(view, w) for w in weights
+                     if w["buffer"] not in result["required"] and w["buffer"] not in placed]
+        scalars = [_described(view, w) for w in weights
+                   if any(m["buffer"] == w["buffer"] for a in assignments for m in a["scalars"])]
     by_buffer = {w["buffer"]: w for w in weights}
-    return {"what": "the LiteRT drafter's weights and their roles (docs/e1.md, Section 11.13)", "model": str(model),
+    return {"what": "the LiteRT drafter's weights and their roles (docs/e1.md, Sections 11.13, 11.14)",
+            "model": str(model),
             "assistant": str(assistant), "section": section["index"], "section_sha256": section["sha256"],
             "subgraphs": analysed, "layers": [a["layers"] for a in assignments], "weights": len(weights),
             "required": result["required"], "mapped": len(result["mapping"]),
             "unplaced": [{"short": by_buffer[b]["short"], "type": by_buffer[b]["type"], "shape": by_buffer[b]["shape"]}
                          for b in result["required"] if b not in placed],
-            "constants": [w["short"] for w in weights if w["buffer"] not in result["required"]
-                          and w["buffer"] not in placed],
+            "constants": constants, "residual_scalars": scalars,
+            "reference_scalars": {k: [float(x) for x in v.reshape(-1)[:4]] for k, v in sorted(reference.items())
+                                  if k.endswith("layer_scalar")},
             "shared": [{"short": m["short"], "sources": [s["source"] for s in m["sources"]]}
                        for m in result["mapping"] if m["shared"]],
             "sources_in_several_buffers": result["sources_in_several_buffers"], "names_disagreeing": disagreeing,
@@ -947,8 +1079,19 @@ def relate(model: Path, assistant: Path, patterns: Sequence[tuple[tuple[str, ...
 
 def mapping_file(result: dict[str, Any]) -> dict[str, Any]:
     """What ``patch`` reads: the file it is for, the buffers it must write, the mapping."""
-    return {"what": "relate's mapping (docs/e1.md, Section 11.13)", "model": result["model"],
-            "section_sha256": result["section_sha256"], "required": result["required"], "mapping": result["mapping"]}
+    return {"what": "relate's mapping (docs/e1.md, Sections 11.13, 11.14)", "version": MAPPING_VERSION,
+            "model": result["model"], "section_sha256": result["section_sha256"], "required": result["required"],
+            "mapping": result["mapping"]}
+
+
+def _values_text(row: dict[str, Any]) -> str:
+    if "problem" in row:
+        return row["problem"]
+    if "values" in row:
+        return ", ".join(f"{v:.6g}" for v in row["values"])
+    if row["all_equal"]:
+        return f"all {row['min']:.6g}"
+    return f"{row['min']:.4g} .. {row['max']:.4g}, mean {row['mean']:.4g}"
 
 
 def render_relate(result: dict[str, Any]) -> str:
@@ -960,7 +1103,9 @@ def render_relate(result: dict[str, Any]) -> str:
              f"- Per-layer matrices found in each analysed subgraph, by role: {result['layers']}.",
              "- To be written but not placed: " + (", ".join(f"{u['short']} ({u['type']} {u['shape']})"
                                                              for u in result["unplaced"]) or "none") + ".",
-             "- Constants of the graph, left as they are: " + (", ".join(result["constants"]) or "none") + ".",
+             "- The drafter's layer scalars (buffers of the checkpoint): " + ("; ".join(
+                 f"{k.replace('model.layers.', 'layer ').replace('.layer_scalar', '')}: "
+                 + ", ".join(f"{x:.6g}" for x in v) for k, v in result["reference_scalars"].items()) or "none") + ".",
              "- Shared buffers (several sources in one buffer): " + ("; ".join(
                  f"{s['short']}: {', '.join(s['sources'])}" for s in result["shared"]) or "none") + ".",
              "- Matrices whose tensors' names give different roles: " + ("; ".join(result["names_disagreeing"])
@@ -971,7 +1116,7 @@ def render_relate(result: dict[str, Any]) -> str:
         lines += ["", "| not placed | why |", "|---|---|"]
         lines += [f"| {p['short']} | {p['why']} |" for p in result["problems"]]
     lines += ["", "| weight | shape | type | source | layout | relative error | cosine | after row scales | after "
-              "column scales | after both | quantising A1 | singular values / A1's |",
+              "column scales | after both | quantising A1 (max-abs) | singular values / A1's |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for e in result["evidence"]:
         if e.get("kind") != "matrix":
@@ -990,6 +1135,20 @@ def render_relate(result: dict[str, Any]) -> str:
         lines.append(f"| {e['short']} | {e['shape']} | {e['source']} | {e['convention']} | "
                      f"{c['as is']:.3g} / {c['minus one']:.3g} / {c['plus one']:.3g} |")
     lines += [f"\n{e['short']}: {e['problem']}" for e in result["evidence"] if "problem" in e]
+    lines += ["", "| scalar on the residual stream | shape | readers | the file's value | placed as | the drafter's "
+              "value | where |", "|---|---|---|---|---|---|---|"]
+    placed = {e["buffer"]: e for e in result["evidence"] if e.get("kind") == "scalar"}
+    refused = {p["buffer"]: p["why"] for p in result["problems"]}
+    for row in result["residual_scalars"]:
+        e = placed.get(row["buffer"])
+        lines.append(f"| {row['short']} | {row['shape']} | {row['readers']} | {_values_text(row)} | "
+                     f"{e['source'] if e else 'not placed'} | {format(e['source_value'], '.6g') if e else '--'} | "
+                     f"{e['where'] if e else refused.get(row['buffer'], '--')} |")
+    if not result["residual_scalars"]:
+        lines.append("| none | | | | | | |")
+    lines += ["", "| constant of the graph, left as it is | shape | type | readers | values |", "|---|---|---|---|---|"]
+    lines += [f"| {row['short']} | {row['shape']} | {row['type']} | {row['readers']} | {_values_text(row)} |"
+              for row in result["constants"]]
     return "\n".join(lines)
 
 
@@ -1024,6 +1183,10 @@ def codec(model: Path) -> dict[str, Any]:
                          "channels_reaching_qmax": float((reach == QMAX[w["type"]]).mean()),
                          "channels_at_minus_qmax_minus_one": float(
                              (per_channel.min(axis=1) == -QMAX[w["type"]] - 1).mean()),
+                         "channels_at_both_ends": float(((per_channel.min(axis=1) == -QMAX[w["type"]] - 1)
+                                                         & (per_channel.max(axis=1) == QMAX[w["type"]])).mean()),
+                         "values_at_lowest": float((per_channel == -QMAX[w["type"]] - 1).mean()),
+                         "values_at_highest": float((per_channel == QMAX[w["type"]]).mean()),
                          "scale_range": [float(scales[0].min()), float(scales[0].max())]})
     return {"what": "the codec's null test on the drafter's quantised weights (docs/e1.md, Section 11.13)",
             "model": str(model), "section": section["index"], "tensors": rows,
@@ -1035,15 +1198,19 @@ def render_codec(result: dict[str, Any]) -> str:
              f"`{result['model']}`, section {result['section']}: every quantised weight decoded and encoded again. "
              f"All bytes back: **{'yes' if result['all_bytes_back'] else 'NO'}**.", "",
              "| weight | shape | type | tensors | bytes back | same scales | zero points 0 | channels at qmax | "
-             "channels at -qmax - 1 | scales |", "|---|---|---|---|---|---|---|---|---|---|"]
+             "channels at -qmax - 1 | channels at both ends | values at -qmax - 1 | values at qmax | scales |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in result["tensors"]:
         lines.append(f"| {r['short']} | {r['shape']} | {r['type']} | {r['tensors']} | "
                      f"{'yes' if r['bytes_back'] else 'NO'} | {'yes' if r['same_scales'] else 'NO'} | "
                      f"{'yes' if r['zero_points_zero'] else 'no'} | {r['channels_reaching_qmax']:.3f} | "
-                     f"{r['channels_at_minus_qmax_minus_one']:.3f} | {r['scale_range'][0]:.3g} .. "
+                     f"{r['channels_at_minus_qmax_minus_one']:.3f} | {r['channels_at_both_ends']:.3f} | "
+                     f"{r['values_at_lowest']:.4f} | {r['values_at_highest']:.4f} | {r['scale_range'][0]:.3g} .. "
                      f"{r['scale_range'][1]:.3g} |")
-    lines += ["", "A channel whose largest |integer| is qmax is what max-abs scales give; a share below 1 means the "
-              "file's scales leave headroom or clip, which `patch` does not reproduce (it uses max-abs)."]
+    lines += ["", "\"Channels at qmax\": the largest |integer| of the channel is qmax, which is what max-abs scales "
+              "give. A channel that holds -qmax - 1 uses the type's whole range; channels that hold both ends, and "
+              "the share of all values that sit on an end, say how much the file's scales clip. `patch` writes 8-bit "
+              "weights by max-abs and 4-bit weights by its `--int4` rule."]
     return "\n".join(lines)
 
 
@@ -1092,12 +1259,16 @@ def _sha256_of(path: Path, begin: int, end: int) -> str:
     return digest.hexdigest()
 
 
-def _encoded(w: dict[str, Any], values: np.ndarray) -> tuple[bytes, bytes | None, np.ndarray]:
-    """A weight's new bytes and scales (None for a float weight) and what they decode to."""
+def _encoded(w: dict[str, Any], values: np.ndarray, rule: str = "maxabs"
+             ) -> tuple[bytes, bytes | None, np.ndarray]:
+    """A weight's new bytes and scales (None for a float weight) and what they decode to; ``rule`` is the
+    quantisation rule of a per-channel weight (``quantise``)."""
     if not w["quantised"]:
         if w["type"] != "FLOAT32":
             raise ValueError(f"{w['short']}: only float32 constants are written as floats")
         data = np.asarray(values, dtype=np.float32).reshape(-1).tobytes()
+        if len(data) != w["bytes"]:
+            raise ValueError(f"{w['short']}: {len(data)} bytes to write where the file has {w['bytes']}")
         return data, None, np.frombuffer(data, dtype=np.float32).astype(np.float64).reshape(values.shape)
     if w["type"] not in QMAX:
         raise ValueError(f"{w['short']}: no encoder for {w['type']}")
@@ -1116,7 +1287,7 @@ def _encoded(w: dict[str, Any], values: np.ndarray) -> tuple[bytes, bytes | None
         scales = np.array([scale], dtype=np.float32)
         decoded = integers.reshape(values.shape).astype(np.float64) * np.float64(scale)
     else:
-        integers, scales = quantise(values, w["type"], dimension)
+        integers, scales = quantise(values, w["type"], dimension, rule)
         if scales.size != first["scales"]:
             raise ValueError(f"{w['short']}: {scales.size} scales where the file has {first['scales']}")
         decoded = integers.reshape(values.shape).astype(np.float64) * scales.astype(np.float64).reshape(
@@ -1125,7 +1296,12 @@ def _encoded(w: dict[str, Any], values: np.ndarray) -> tuple[bytes, bytes | None
 
 
 def _plan(weights: Sequence[dict[str, Any]], mapping: dict[str, Any], reference: dict[str, np.ndarray],
-          shared: str) -> tuple[list[tuple[int, bytes]], list[dict[str, Any]]]:
+          shared: str, int4: str = "maxabs", control: bool = False
+          ) -> tuple[list[tuple[int, bytes]], list[dict[str, Any]]]:
+    """What a patch writes (position in the section, bytes) and its report rows. ``int4`` is the rule of the 4-bit
+    weights (8-bit ones are max-abs, the file's own rule). ``control`` shifts the output table by one token (row i
+    takes row i - 1's values), so that every draft is the token after the drafter's choice: a drafter with the
+    same weights' statistics whose drafts are wrong."""
     by_buffer = {w["buffer"]: w for w in weights}
     plan = {m["buffer"]: m for m in mapping["mapping"]}
     required = set(mapping["required"]) | {w["buffer"] for w in weights if w["quantised"] or w["argument"]}
@@ -1148,14 +1324,24 @@ def _plan(weights: Sequence[dict[str, Any]], mapping: dict[str, Any], reference:
         if spread > 0 and shared == "refuse":
             raise ValueError(f"{m['short']} is one buffer for {len(candidates)} sources that differ (largest "
                              f"relative difference from their mean {spread:.3g}): --shared mean writes their mean")
-        data, scale_bytes, decoded = _encoded(w, values)
+        shifted = control and any(s.get("role") in TABLES for s in m["sources"])
+        if shifted:
+            values = np.roll(values, 1, axis=int(np.argmax(values.shape)))
+        rule = int4 if w["type"] == "INT4" else "maxabs"
+        data, scale_bytes, decoded = _encoded(w, values, rule)
         writes.append((w["position"], data))
         if scale_bytes is not None:
             writes += [(t["scale_position"], scale_bytes) for t in w["tensors"]]
-        rows.append({"short": m["short"], "sources": [s["source"] for s in m["sources"]], "type": w["type"],
-                     "convention": m["sources"][0]["convention"], "layout": m["sources"][0]["layout"],
-                     "tensors": len(w["tensors"]), "quantisation_error": _relative(decoded, values),
-                     "shared_spread": spread if len(candidates) > 1 else None})
+        row = {"short": m["short"], "sources": [s["source"] for s in m["sources"]], "type": w["type"],
+               "convention": m["sources"][0]["convention"], "layout": m["sources"][0]["layout"],
+               "tensors": len(w["tensors"]), "rule": rule if w["quantised"] else None,
+               "quantisation_error": _relative(decoded, values), "shifted": shifted,
+               "shared_spread": spread if len(candidates) > 1 else None}
+        if w["quantised"] and rule != "maxabs" and w["tensors"][0]["scales"] > 1:
+            row["maxabs_error"] = _relative(_encoded(w, values, "maxabs")[2], values)
+        rows.append(row)
+    if control and not any(r["shifted"] for r in rows):
+        raise ValueError("the control shifts the output table, and the mapping places none")
     return writes, rows
 
 
@@ -1175,10 +1361,13 @@ def _null_plan(view: memoryview, weights: Sequence[dict[str, Any]]) -> list[tupl
 
 
 def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] | None,
-          null: bool = False, shared: str = "refuse") -> dict[str, Any]:
+          null: bool = False, shared: str = "refuse", int4: str = "mse", control: bool = False) -> dict[str, Any]:
     """The module docstring's ``patch``."""
     if not null and (weights is None or mapping is None):
         raise ValueError("a patch needs --weights and --mapping, or --null")
+    if not null and mapping.get("version") != MAPPING_VERSION:
+        raise ValueError(f"the mapping is of version {mapping.get('version')}, not {MAPPING_VERSION}: run relate "
+                         "again")
     size = Path(model).stat().st_size
     out.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(out.parent).free < 1.1 * size:
@@ -1188,7 +1377,8 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
         if not null and mapping.get("section_sha256") != section["sha256"]:
             raise ValueError("the mapping was made for another file (its drafter section's SHA-256 differs)")
         found = weights_of(view, tfl_model)
-        writes, rows = (_null_plan(view, found), []) if null else _plan(found, mapping, reference, shared)
+        writes, rows = ((_null_plan(view, found), []) if null
+                        else _plan(found, mapping, reference, shared, int4, control))
     tmp = out.with_name(out.name + ".tmp")
     shutil.copyfile(model, tmp)
     with open(tmp, "r+b") as handle:
@@ -1204,6 +1394,7 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
             handle.write(hashed.encode())
     tmp.replace(out)
     result = _verify(model, out, section, writes, stamp, hashed, rows, null)
+    result.update(int4=None if null else int4, control=control, weights_from=None if null else str(weights))
     if not null:
         with drafter_section(out) as (_, view, tfl_model):          # every tensor of a written weight, decoded
             again = {w["buffer"]: w for w in weights_of(view, tfl_model)}
@@ -1267,12 +1458,18 @@ def _verify(model: Path, out: Path, section: dict[str, Any], writes: Sequence[tu
 
 
 def render_patch(result: dict[str, Any]) -> str:
-    lines = ["# A drafter written into a copy of the LiteRT-LM file (docs/e1.md, Section 11.13)", "",
+    lines = ["# A drafter written into a copy of the LiteRT-LM file (docs/e1.md, Sections 11.13, 11.14)", "",
              f"`{result['out']}` from `{result['model']}`"
-             + (" (the null patch: the file's own integers and scales back)" if result["null"] else "") + ": "
+             + (" (the null patch: the file's own integers and scales back)" if result["null"]
+                else f", the weights of `{result.get('weights_from')}`") + ": "
              f"{result['ranges']} ranges written, {result['bytes_changed_inside']:,} bytes changed in them, "
              f"{result['bytes_changed_outside']} outside them; identical to the original: "
              f"{'yes' if result['identical'] else 'no'}."]
+    if result.get("control"):
+        lines.append("- **The control**: the output table is shifted by one token, so every draft is the token "
+                     "after the drafter's choice. It is never a drafter to use.")
+    if result.get("int4"):
+        lines.append(f"- 4-bit weights by the rule `{result['int4']}`; 8-bit weights by max-abs, the file's own rule.")
     s = result["sha256_item"]
     if s is None:
         lines.append("- The drafter section has no `sha256` item.")
@@ -1284,11 +1481,13 @@ def render_patch(result: dict[str, Any]) -> str:
         lines.append("- Shared buffers written with the mean of their sources (largest relative difference of a "
                      "source from it): " + "; ".join(f"{r['short']} {r['shared_spread']:.3g}" for r in spread) + ".")
     if result["weights"]:
-        lines += ["", "| weight | from | stored | layout | type | tensors | quantisation error |",
-                  "|---|---|---|---|---|---|---|"]
+        lines += ["", "| weight | from | stored | layout | type | tensors | rule | quantisation error | with max-abs |",
+                  "|---|---|---|---|---|---|---|---|---|"]
         for r in result["weights"]:
+            other = f"{r['maxabs_error']:.4f}" if "maxabs_error" in r else "--"
             lines.append(f"| {r['short']} | {', '.join(r['sources'])} | {r['convention']} | {r['layout']} | "
-                         f"{r['type']} | {r['tensors']} | {r['quantisation_error']:.4f} |")
+                         f"{r['type']} | {r['tensors']} | {r.get('rule') or '--'} | {r['quantisation_error']:.4f} | "
+                         f"{other} |")
     return "\n".join(lines)
 
 
@@ -1362,6 +1561,165 @@ def render_compare(result: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
+# The engine test's reading (docs/e1.md, Section 11.14)
+# ---------------------------------------------------------------------------------------------
+
+def _rate_ratio(tokens: Any, seconds: Any, base_tokens: Any, base_seconds: Any) -> Any:
+    return (tokens / seconds) / (base_tokens / base_seconds)
+
+
+def _ratio_of_rate_ratios(*c: Any) -> Any:
+    return _rate_ratio(*c[:4]) / _rate_ratio(*c[4:])
+
+
+def _engine_run(directory: Path) -> dict[str, Any]:
+    """One run of ``e1_litert.py``: per mode and prompt, the text, the decoded tokens and the decode seconds."""
+    modes: dict[str, dict[str, dict[str, Any]]] = {}
+    with open(directory / "samples.jsonl", encoding="utf-8") as handle:
+        for line in handle:
+            r = json.loads(line)
+            modes.setdefault(r["mode"], {})[r["id"]] = {
+                "text": r["text"], "tokens": float(r["decode_tokens"]),
+                "seconds": r["decode_tokens"] / r["decode_tokens_per_second"]}
+    summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    return {"modes": modes, "failed": summary.get("failed", {}), "environment": summary.get("environment", {}),
+            "sha256": summary.get("model", {}).get("sha256")}
+
+
+def _verdict(low: float, high: float, above: str, below: str) -> str:
+    if low > 1.0:
+        return above
+    if high < 1.0:
+        return below
+    return "not resolved (the interval holds 1)"
+
+
+def read_engine(runs: dict[str, Path], reference: str = "google", control: str = "control",
+                compare_pair: tuple[str, str] = ("a2", "a1"), resamples: int = 10_000, seed: int = 0
+                ) -> dict[str, Any]:
+    """The engine test's rules E1 to E4 (docs/e1.md, Section 11.14) over runs of ``e1_litert.py`` with the modes
+    ``off`` and ``on``, one per file (``reference``: Google's file; ``control``: the copy whose drafts are wrong;
+    the other tags: copies that hold a drafter). Every rate is the runtime's decode rate, summed over the prompts
+    that every run holds; intervals are 95% paired bootstraps over prompts.
+
+    - ``s`` of a file is its decode rate with speculative decoding ``on`` over its own ``off`` (the two modes run
+      back to back on each prompt, so a drift between runs cancels).
+    - E1 (exactness): ``on`` gives ``off``'s text, per file; and a copy's ``off`` gives the reference's ``off`` text
+      (the patch touches the drafter only).
+    - E2 (the patched bytes are what the engine runs): s(control) / s(reference) lies clearly below 1; if it does
+      not, E3 and E4 are not read.
+    - E3 (the reading): s(a2) / s(a1), clearly above 1, clearly below, or not resolved.
+    - E4 (described): tokens per round of a file, s(file) / s(control), which holds if a round costs the same
+      whatever it accepts and the control accepts nothing; and s(copy) / s(reference)."""
+    from chat_vpa.e0_report import paired_bootstrap
+
+    loaded = {tag: _engine_run(Path(path)) for tag, path in runs.items()}
+    if reference not in loaded:
+        raise ValueError(f"the reading needs the run of the reference file ({reference})")
+    usable = {tag: run for tag, run in loaded.items() if "off" in run["modes"] and "on" in run["modes"]}
+    out: dict[str, Any] = {"what": "the engine test's reading (docs/e1.md, Section 11.14)",
+                           "runs": {tag: str(path) for tag, path in runs.items()},
+                           "environment": loaded[reference]["environment"],
+                           "without_on": {tag: run["failed"].get("on", "no samples of mode on")
+                                          for tag, run in loaded.items() if tag not in usable},
+                           "files": {}, "ratios": [], "tokens_per_round": {}}
+    if reference not in usable:
+        raise ValueError(f"the reference's run has no mode on: {out['without_on'][reference]}")
+    ids = [i for i in usable[reference]["modes"]["off"]
+           if all(i in run["modes"]["off"] and i in run["modes"]["on"] for run in usable.values())]
+    if not ids:
+        raise ValueError("the runs share no prompt")
+    out["prompts"] = len(ids)
+
+    def columns(tag: str) -> list[list[float]]:
+        on, off = usable[tag]["modes"]["on"], usable[tag]["modes"]["off"]
+        return [[on[i]["tokens"] for i in ids], [on[i]["seconds"] for i in ids],
+                [off[i]["tokens"] for i in ids], [off[i]["seconds"] for i in ids]]
+
+    def interval(columns_: list[list[float]], statistic: Any) -> dict[str, float]:
+        point, low, high = paired_bootstrap(columns_, statistic, resamples, seed)
+        return {"point": float(point), "low": float(low), "high": float(high)}
+
+    base_off = usable[reference]["modes"]["off"]
+    for tag, run in usable.items():
+        on, off = run["modes"]["on"], run["modes"]["off"]
+        c = columns(tag)
+        out["files"][tag] = {
+            "sha256": run["sha256"], "off_tokens_per_second": sum(c[2]) / sum(c[3]),
+            "on_tokens_per_second": sum(c[0]) / sum(c[1]), "s": interval(c, _rate_ratio),
+            "on_same_text_as_off": sum(on[i]["text"] == off[i]["text"] for i in ids),
+            "off_same_text_as_reference": sum(off[i]["text"] == base_off[i]["text"] for i in ids)}
+
+    def ratio(a: str, b: str, above: str, below: str, rule: str) -> None:
+        if a in usable and b in usable:
+            ci = interval(columns(a) + columns(b), _ratio_of_rate_ratios)
+            out["ratios"].append({"rule": rule, "numerator": a, "denominator": b, "ratio": ci,
+                                  "reading": _verdict(ci["low"], ci["high"], above, below)})
+
+    ratio(control, reference, "the control is NOT slower than Google's file: the patched bytes are not shown to "
+          "be what the engine runs", "the control is clearly slower: the engine runs the patched bytes", "E2")
+    ratio(*compare_pair, f"{compare_pair[0]}'s copy pays over {compare_pair[1]}'s clearly",
+          f"{compare_pair[0]}'s copy costs against {compare_pair[1]}'s clearly", "E3")
+    for tag in usable:
+        if tag not in (reference, control):
+            ratio(tag, reference, f"{tag}'s copy is clearly faster than Google's drafter",
+                  f"{tag}'s copy is clearly slower than Google's drafter", "E4")
+    if control in usable:
+        for tag in usable:
+            if tag != control:
+                out["tokens_per_round"][tag] = interval(columns(tag) + columns(control), _ratio_of_rate_ratios)
+    e2 = next((x for x in out["ratios"] if x["rule"] == "E2"), None)
+    out["e2"] = ("not checked: no run of the control" if e2 is None
+                 else "holds" if e2["ratio"]["high"] < 1.0 else "does not hold")
+    exact = {tag: f["on_same_text_as_off"] == len(ids) for tag, f in out["files"].items()}
+    same_target = {tag: f["off_same_text_as_reference"] == len(ids) for tag, f in out["files"].items()}
+    out["e1"] = {"on_exact": exact, "off_is_the_references": same_target,
+                 "reading": ("exact in every file, and every copy's target is the reference's"
+                             if all(exact.values()) and all(same_target.values()) else
+                             "NOT exact everywhere: " + ", ".join(
+                                 f"{tag} ({f['on_same_text_as_off']} of {len(ids)} on = off, "
+                                 f"{f['off_same_text_as_reference']} of {len(ids)} off = the reference's)"
+                                 for tag, f in out["files"].items()
+                                 if not (exact[tag] and same_target[tag])))}
+    return out
+
+
+def render_engine(r: dict[str, Any]) -> str:
+    env = r.get("environment", {})
+    where = (f"{env.get('runtime', 'LiteRT-LM')}, {env.get('backend', '?')}"
+             + (f", {env['cpu_threads']} threads" if env.get("cpu_threads") else ""))
+    lines = ["# The engine test: a drafter's copy in LiteRT-LM (docs/e1.md, Section 11.14)", "",
+             f"{where}; {r['prompts']} prompts that every run holds. Rates are the runtime's decode rates (*measured*)"
+             "; s is a file's rate with speculative decoding on over its own off; intervals are 95% paired "
+             "bootstraps over prompts.", "",
+             "| file | off tok/s | on tok/s | s = on / off | on = off's text | off = Google's off text | tokens per "
+             "round (s / the control's s; *computed*) |", "|---|---|---|---|---|---|---|"]
+    for tag, f in r["files"].items():
+        s = f["s"]
+        tau = r["tokens_per_round"].get(tag)
+        if tau is not None:
+            rounds = f"{tau['point']:.2f} [{tau['low']:.2f}, {tau['high']:.2f}]"
+        else:
+            rounds = "1 (assumed)" if r["tokens_per_round"] else "--"
+        lines.append(f"| {tag} | {f['off_tokens_per_second']:.1f} | {f['on_tokens_per_second']:.1f} | "
+                     f"{s['point']:.3f} [{s['low']:.3f}, {s['high']:.3f}] | {f['on_same_text_as_off']} of "
+                     f"{r['prompts']} | {f['off_same_text_as_reference']} of {r['prompts']} | {rounds} |")
+    for tag, why in r["without_on"].items():
+        lines.append(f"\n{tag}: speculative decoding could not start ({why}); it is in no ratio.")
+    lines += ["", f"- E1 (exactness): {r['e1']['reading']}."]
+    for x in r["ratios"]:
+        c = x["ratio"]
+        lines.append(f"- {x['rule']}: s({x['numerator']}) / s({x['denominator']}) = {c['point']:.3f} "
+                     f"[{c['low']:.3f}, {c['high']:.3f}]: {x['reading']}.")
+    if r["e2"] != "holds":
+        lines.append(f"- E2 {r['e2']}" + (": by the rule, E3 and E4 are not read." if r["e2"] == "does not hold"
+                                           else "; E3 and E4 stand without it."))
+    lines += ["", "Tokens per round hold if a round costs the same whatever it accepts and the control accepts "
+              "nothing; they are described, not read by a rule."]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------------------------
 
@@ -1384,8 +1742,16 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--mapping", type=Path, default=None, help="relate's mapping.json")
     w.add_argument("--shared", choices=("refuse", "mean"), default="refuse",
                    help="a shared buffer whose sources differ: refuse, or write their mean")
+    w.add_argument("--int4", choices=RULES, default="mse",
+                   help="the rule of the 4-bit weights: the least squared error over [-8, 7], or max-abs over [-7, 7]")
+    w.add_argument("--control", action="store_true",
+                   help="shift the output table by one token: a drafter whose drafts are wrong (the engine's control)")
     w.add_argument("--null", action="store_true", help="write the file's own integers and scales back")
     w.add_argument("--out", type=Path, required=True, help="the new .litertlm file (its report beside it)")
+    e = sub.add_parser("read-engine")
+    e.add_argument("--run", action="append", required=True, metavar="TAG=DIR",
+                   help="a run of e1_litert.py with the modes off and on (google=..., a1=..., a2=..., control=...)")
+    e.add_argument("--out", type=Path, required=True)
     k = sub.add_parser("compare")
     k.add_argument("--a", type=Path, required=True)
     k.add_argument("--b", type=Path, required=True)
@@ -1410,9 +1776,14 @@ def main(argv: list[str] | None = None) -> int:
             text = render_codec(result)
         elif args.command == "patch":
             mapping = json.loads(args.mapping.read_text(encoding="utf-8")) if args.mapping else None
-            result = patch(args.model, args.out, args.weights, mapping, args.null, args.shared)
+            result = patch(args.model, args.out, args.weights, mapping, args.null, args.shared, args.int4,
+                           args.control)
             name, text = "patch", render_patch(result)
             args.out = args.out.parent
+        elif args.command == "read-engine":
+            runs = dict(item.split("=", 1) for item in args.run)
+            result, name = read_engine({tag: Path(path) for tag, path in runs.items()}), "engine"
+            text = render_engine(result)
         else:
             result, name = compare(args.a, args.b), "compare"
             text = render_compare(result)
