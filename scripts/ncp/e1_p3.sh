@@ -51,6 +51,15 @@
 #                                        SYMMETRY ["stream units scale"]: fewer of them write OUT/sym-<names> instead
 #                                        (SYMMETRY=units: OUT/sym-units), to find which one a failed S1 is about;
 #                                        then ENGINE_TAGS="sym-units" bash scripts/ncp/e1_p3.sh engine
+#   bash scripts/ncp/e1_p3.sh ranges     Section 11.17 (CPU, seconds): how the drafter's graph quantises its
+#                                        activations, per module of Transformers' drafter: the scale and zero point
+#                                        that the file fixes for each matrix's input and output (OUT/route/ranges;
+#                                        show-ranges). Then: bash scripts/ncp/e1_step1.sh count-static
+#   bash scripts/ncp/e1_p3.sh cal        Section 11.17, only if rules V1 and V2 call for it
+#                                        (runs/e1-step1/count/static/decision.json): A1's and A2's copies with the
+#                                        activation ranges calibrated on their own activations written as well
+#                                        (OUT/a1-cal, OUT/a2-cal; CPU, minutes; 2.4 GB each). Then:
+#                                        ENGINE_TAGS="a1-cal a2-cal" bash scripts/ncp/e1_p3.sh engine (rule V3)
 #
 # Both run in LiteRT-LM's environment (runs/assets/venvs/litert), whose litert-lm 0.20.0 brings litert-lm-builder
 # 0.20.0 with it: nothing is installed. Variables (defaults in brackets): OUT [runs/e1-p3]   ASSETS [runs/assets]
@@ -64,7 +73,7 @@
 # ROUTE_ROLES: a JSON file of matrix names for relate if the file's are not Google's (chat_vpa/e1_p3_route.py)
 # A part that has finished is skipped (its .done marker). Never shuts the server down.
 set -euo pipefail
-PASS_VARS="OUT ASSETS A2 ENGINE_BACKENDS ENGINE_PROMPTS ENGINE_TAGS THREADS MAX_NEW SHARED INT4 ROUTE_ROLES NOISE SYMMETRY"
+PASS_VARS="OUT ASSETS A2 ENGINE_BACKENDS ENGINE_PROMPTS ENGINE_TAGS THREADS MAX_NEW SHARED INT4 ROUTE_ROLES NOISE SYMMETRY STATIC DECISION"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -75,6 +84,8 @@ LITERT_PY="$ASSETS/venvs/litert/bin/python"
 LITERT_MODEL="$ASSETS/litert/gemma-4-E2B-it.litertlm"
 DRAFTER="$ASSETS/models/gemma-4-E2B-it-assistant"
 A2="$(runs_dir "${A2:-runs/e1-step1/a2/final}")"
+STATIC="$(runs_dir "${STATIC:-runs/e1-step1/static}")"          # e1_step1.sh count-static: the calibrated ranges
+DECISION="$(runs_dir "${DECISION:-runs/e1-step1/count/static}")/decision.json"
 ENGINE_BACKENDS="${ENGINE_BACKENDS:-cpu}"
 ENGINE_PROMPTS="${ENGINE_PROMPTS:-50}"
 THREADS="${THREADS:-4}"
@@ -268,6 +279,42 @@ show_held() {
   done
 }
 
+# Section 11.17: the graph's own activation ranges, per module.
+ranges_report() {
+  ready
+  [[ -f "$OUT/route/relate.v$ROUTE_VERSION.done" && -f "$OUT/route/relate/mapping.json" ]] \
+    || die "the route has not run (bash scripts/ncp/e1_p3.sh route)"
+  route_step ranges ranges --model "$LITERT_MODEL" --mapping "$OUT/route/relate/mapping.json" \
+    --out "$OUT/route/ranges"
+  log "written: bash scripts/ncp/e1_p3.sh show-ranges"
+}
+
+show_ranges() {
+  if [[ -f "$OUT/route/ranges/ranges.md" ]]; then cat "$OUT/route/ranges/ranges.md"
+  else echo "ranges: not run"; fi
+}
+
+# Section 11.17: the calibrated copies, if V1 and V2 call for them.
+cal() {
+  ready
+  [[ -f "$DECISION" ]] || die "rules V1 and V2 have not been read ($DECISION): bash scripts/ncp/e1_step1.sh count-static"
+  if ! foreign "$LITERT_PY" -I - "$DECISION" <<'PYEOF'
+import json, sys
+sys.exit(0 if json.load(open(sys.argv[1], encoding="utf-8")).get("make_copies") else 1)
+PYEOF
+  then
+    log "V1 and V2 do not call for the calibrated copies ($DECISION): none written"
+    return 0
+  fi
+  local tag
+  for tag in a1-held a2-held; do
+    [[ -f "$STATIC/$tag/ranges.json" ]] || die "$tag's own ranges are missing ($STATIC/$tag/ranges.json)"
+  done
+  copy a1-cal "$DRAFTER" --ranges "$STATIC/a1-held/ranges.json"
+  copy a2-cal "$A2" --ranges "$STATIC/a2-held/ranges.json"
+  log "written: ENGINE_TAGS=\"a1-cal a2-cal\" bash scripts/ncp/e1_p3.sh engine"
+}
+
 engine() {
   ready
   check_gpu_free                                       # the speeds need an otherwise idle machine
@@ -357,10 +404,13 @@ case "$ACTION" in
   show-selftest) show_selftest ;;
   held)          held ;;
   show-held)     show_held ;;
+  ranges)        ranges_report ;;
+  show-ranges)   show_ranges ;;
+  cal)           cal ;;
   all)     ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER"; part repack --model "$LITERT_MODEL"
            log "P3 finished: bash scripts/ncp/e1_p3.sh show" ;;
   inspect) ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER" ;;
   repack)  ready; part repack --model "$LITERT_MODEL" ;;
   show)    show ;;
-  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine|selftest|show-selftest|held|show-held]" ;;
+  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine|selftest|show-selftest|held|show-held|ranges|show-ranges|cal]" ;;
 esac

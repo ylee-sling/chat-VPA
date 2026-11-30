@@ -71,18 +71,24 @@ author's queue of 29 November (`bash scripts/ncp/e1_queue.sh`) then measured thr
 LiteRT-LM the copies are exact and are what the engine runs, but they draft nothing that verification accepts (1.01
 and 1.00 tokens per round against 2.06 for Google's own drafter). A test of the route on Google's own drafter (`bash
 scripts/ncp/e1_diagnose.sh`, Section 11.16) found the route sound in both directions, so the copies fail for what
-float-trained weights meet in that file: 4-bit weights, 8-bit inputs to every quantised matrix, and a quantised
-target's states. Which of these it is, is being counted in PyTorch (`QUEUE="held tables" bash
-scripts/ncp/e1_queue.sh`). A3-0 at 6 drafts decodes 1.62x the model alone in PyTorch on the L4 in float32, token for
-token the model's text, ahead of Google's drafter (1.45x) and A2 (1.54x) there; at the same draft length it accepts
-fewer tokens than either, and it wins on the cost of a cycle (one drafter call), which is a property of that runtime.
-A3-oracle, the same drafter given the true block's code, accepts fewer tokens than A3-0, so by its registered gate A3
-is not trained. B1, E0's Block-DFM as a drafter the model verifies, which Step 0's bridge admitted (E0's checkpoints,
-unchanged, yield 2.6 tokens per backbone pass on MBPP code), goes ahead by the author's decision of 30 November:
-trained as registered and counted first, timed only if the count reaches 2.3 tokens per cycle. Before any product
-claim the LiteRT-LM measurement runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
-scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
-ceiling that the cost of a pass sets for any drafter, and E0's checkpoints as verified block drafters.
+float-trained weights meet in that file. Counted in PyTorch (Section 11.17), the copies' 4-bit weights cost A1 and
+A2 about a third of their accepted drafts and 8-bit inputs quantised per vector about 1%: neither explains drafting
+nothing. The file itself quantises the inputs and outputs of 22 of its 23 matrices with ranges fixed for Google's
+drafter, and A1's input projection is 7 to 11 times larger than the file's; that is being counted next, before the
+copies are written again with ranges of their own (`QUEUE="static b1" bash scripts/ncp/e1_queue.sh`). A3-0 at 6
+drafts decodes 1.62x the model alone in PyTorch on the L4 in float32, token for token the model's text, ahead of
+Google's drafter (1.45x) and A2 (1.54x) there, and it leads in bfloat16 on the L4 as well (1.61x, not token-identical);
+on the server's CPU A2 is faster (1.70x against 1.61x). At the same draft length A3-0 accepts fewer tokens than
+either, and it wins on the cost of a cycle (one drafter call), which is a property of that runtime. A3-oracle, the
+same drafter given the true block's code, accepts fewer tokens than A3-0, so by its registered gate A3 is not
+trained. B1, E0's Block-DFM as a drafter the model verifies, which Step 0's bridge admitted (E0's checkpoints,
+unchanged, yield 2.6 tokens per backbone pass on MBPP code), is built and runs after that count by the author's
+decision of 30 November: trained as registered and counted first, timed only if the count reaches 2.3 tokens per
+cycle. The protocol run on IFEval, as a workload and a check of exactness, is drafted for the author
+(`docs/e1.md`, Section 12). Before any product claim the LiteRT-LM measurement runs on a physical laptop. Step 0
+itself (`bash scripts/ncp/e1_setup.sh`, then `bash scripts/ncp/e1_step0.sh`) measured the model alone and with
+Google's drafter in PyTorch, LiteRT-LM and vLLM, the ceiling that the cost of a pass sets for any drafter, and E0's
+checkpoints as verified block drafters.
 
 E0's record: its pre-registration, the checks before the run, the decisions and the result are in
 [`docs/e0.md`](docs/e0.md). What the preprint draft is known to get wrong is listed in

@@ -157,9 +157,11 @@ from chat_vpa.e1_p3 import (
     section_table,
 )
 
-__all__ = ["ROLES", "SYMMETRIES", "as_transformers", "assign_roles", "buffer_roles", "codec", "compare",
-           "decode_integers", "encode_integers", "extract", "mapping_for", "patch", "quantise", "read_engine",
-           "read_graph", "readers", "readers_of", "relate", "replace_tensors", "role_of", "symmetric", "weights_of", "with_noise", "write_safetensors"]
+__all__ = ["ROLES", "SYMMETRIES", "activation_positions", "as_transformers", "assign_roles", "buffer_roles",
+           "calibrated", "codec", "compare", "decode_integers", "encode_integers", "extract", "mapping_for",
+           "module_of", "patch", "quantisation_points", "quantise", "ranges", "read_engine", "read_graph", "readers",
+           "readers_of", "relate", "replace_tensors", "representable", "role_of", "symmetric", "weights_of",
+           "with_noise", "write_safetensors"]
 
 QMAX = {"INT4": 7, "INT8": 127, "INT16": 32_767}
 RULES = ("maxabs", "mse")
@@ -212,6 +214,12 @@ SOURCES = {
 SKIP_SCALE = "skip_scale"
 NORM_MARKERS = ("RSQRT", "SQRT", "POW")
 MAPPING_VERSION = 2                # relate's mapping.json: 2 places the residual stream's scalars
+# Activations (Section 11.17): a tensor without weight bytes whose quantisation has at most this many scales is read
+# as an activation's; the operators that pass a quantised activation on without changing a number (TFLite gives
+# their input and output one scale and zero point); the integer range of an 8-bit activation.
+ACTIVATION_SCALES = 16
+SHAPE_ONLY = ("RESHAPE", "SQUEEZE", "EXPAND_DIMS", "TRANSPOSE")
+ACTIVATION_QMIN, ACTIVATION_QMAX = -128, 127
 # The exact symmetries of ``symmetric`` (docs/e1.md, Section 11.15), and where the drafter's residual stream meets
 # each of Transformers' tensors: by the end of its name.
 SYMMETRIES = ("stream", "units", "scale")
@@ -334,13 +342,20 @@ def read_graph(view: memoryview, model: Any, s: int) -> dict[str, Any]:
         info = _tensor_info(model, tensor, tfl)
         tensors[j] = {"name": info["name"], "type": info["type"], "shape": info["shape"]}
         if not _weight_bytes(info["storage"]):
+            q = tensor.Quantization()
+            if q is not None and 0 < q.ScaleLength() <= ACTIVATION_SCALES:        # an activation's (Section 11.17)
+                tensors[j]["quantisation"] = {
+                    "scale": [float(x) for x in q.ScaleAsNumpy()],
+                    "zero_point": [int(x) for x in q.ZeroPointAsNumpy()] if q.ZeroPointLength() else [],
+                    "dimension": int(q.QuantizedDimension())}
             continue
         constants[j] = {"name": info["name"], "shape": info["shape"], "type": info["type"],
                         "buffer": info["storage"]["buffer"],
                         "quantised": bool(info["quantisation"] and info["quantisation"]["scales"]),
                         "values": _small_values(view, model, tensor, info["type"])}
     return {"index": s, "ops": ops, "constants": constants, "tensors": tensors,
-            "inputs": [int(t) for t in (sub.InputsAsNumpy() if sub.InputsLength() else [])]}
+            "inputs": [int(t) for t in (sub.InputsAsNumpy() if sub.InputsLength() else [])],
+            "outputs": [int(t) for t in (sub.OutputsAsNumpy() if sub.OutputsLength() else [])]}
 
 
 def signature_subgraphs(model: Any) -> list[int]:
@@ -1601,10 +1616,14 @@ def _null_plan(view: memoryview, weights: Sequence[dict[str, Any]]) -> list[tupl
 
 def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] | None,
           null: bool = False, shared: str = "refuse", int4: str = "mse", control: bool = False,
-          own: bool = False, symmetry: Sequence[str] = (), noise: float = 0.0, seed: int = 0) -> dict[str, Any]:
+          own: bool = False, symmetry: Sequence[str] = (), noise: float = 0.0, seed: int = 0,
+          given_ranges: dict[str, Any] | None = None) -> dict[str, Any]:
     """The module docstring's ``patch``. ``own`` writes the file's own drafter (``extract``) instead of
     ``weights``'; ``symmetry`` writes the drafter after ``symmetric``'s exact symmetries; ``noise`` adds
-    ``with_noise`` to its 4-bit weights before they are quantised."""
+    ``with_noise`` to its 4-bit weights before they are quantised; ``given_ranges`` (``ranges.json``'s form) also
+    writes the activations' scales and zero points (``_range_writes``, Section 11.17)."""
+    if given_ranges is not None and null:
+        raise ValueError("the null patch writes the file's own bytes: it takes no --ranges")
     if own and (weights is not None or null or control):
         raise ValueError("--own writes the file's own drafter: it goes with neither --weights, --null nor --control")
     if null and (symmetry or noise):
@@ -1635,6 +1654,15 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
             reference = with_noise(reference, four_bit, noise, seed)
         writes, rows = ((_null_plan(view, found), []) if null
                         else _plan(found, mapping, reference, shared, int4, control))
+        range_rows: list[dict[str, Any]] = []
+        if given_ranges is not None:
+            extra, range_rows = _range_writes(view, tfl_model, mapping, given_ranges)
+            taken = sorted((p, p + len(d)) for p, d in writes)
+            for position, data in extra:
+                end = position + len(data)
+                if any(a < end and position < b for a, b in taken):                 # pragma: no cover
+                    raise ValueError("an activation's quantisation lies inside a weight's written bytes")
+            writes = [*writes, *extra]
     tmp = out.with_name(out.name + ".tmp")
     shutil.copyfile(model, tmp)
     with open(tmp, "r+b") as handle:
@@ -1650,6 +1678,7 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
             handle.write(hashed.encode())
     tmp.replace(out)
     result = _verify(model, out, section, writes, stamp, hashed, rows, null)
+    result["activation_ranges"] = range_rows
     result.update(int4=None if null else int4, control=control, own=own, symmetry=how or None,
                   noise=float(noise) or None, seed=seed if symmetry or noise else None,
                   weights_from=None if null else "the file's own drafter" if own else str(weights))
@@ -1747,6 +1776,11 @@ def render_patch(result: dict[str, Any]) -> str:
     if result.get("noise"):
         lines.append(f"- **Noise**: Gaussian, {result['noise']:g} of each 4-bit weight's size, added before "
                      f"quantisation (seed {result['seed']}). It is never a drafter to use.")
+    if result.get("activation_ranges"):
+        lines.append("- **Activations' scales and zero points written** (Section 11.17), the file's range -> the "
+                     "new one: " + "; ".join(
+                         f"{r['module']} {r['side']} [{r['old'][0]:.3g}, {r['old'][1]:.3g}] -> "
+                         f"[{r['new'][0]:.3g}, {r['new'][1]:.3g}]" for r in result["activation_ranges"]) + ".")
     if result.get("own") and result["weights"]:
         worst = max(result["weights"], key=lambda r: r["quantisation_error"])
         lines.append(f"- Largest quantisation error against what was to be written: {worst['short']} "
@@ -1942,18 +1976,17 @@ def render_extract(result: dict[str, Any]) -> str:
 DYNAMIC_KINDS = ("FULLY_CONNECTED", "BATCH_MATMUL", "CONV_2D")
 
 
-def readers_of(graph: dict[str, Any]) -> list[dict[str, Any]]:
-    """For every quantised matrix of ``graph`` (``read_graph``): the operators that only pass it on
-    (``WEIGHT_TRANSFORMS``), the operator that applies it, and the types of that operator's other inputs.
-    ``dynamic`` is true where the matrix reaches one of ``DYNAMIC_KINDS`` still quantised (no DEQUANTIZE on the
-    way) and that operator has a float input: there the engine quantises the input to 8 bits."""
+def _applications(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every application of a quantised matrix in ``graph``: the matrix's constant tensor, the operators that only
+    pass it on (``WEIGHT_TRANSFORMS``, no other variable input), the operator that applies it and the tensor of the
+    matrix that operator reads."""
     _, consumers = _links(graph)
-    types = {t: info["type"] for t, info in graph.get("tensors", {}).items()}
-    rows = []
+    out = []
     for t, c in sorted(graph["constants"].items()):
         if not (c["quantised"] and _names_matrix(c)):
             continue
-        frontier, seen = [(t, ())], set()
+        frontier: list[tuple[int, tuple[str, ...]]] = [(t, ())]
+        seen: set[tuple[int, int]] = set()
         while frontier:
             tensor, through = frontier.pop(0)
             for i in consumers.get(tensor, []):
@@ -1965,11 +1998,25 @@ def readers_of(graph: dict[str, Any]) -> list[dict[str, Any]]:
                 if op["kind"] in WEIGHT_TRANSFORMS and not others:
                     frontier += [(x, (*through, op["kind"])) for x in op["outputs"]]
                     continue
-                kinds = [types.get(x, "?") for x in others]
-                rows.append({"subgraph": graph["index"], "name": c["name"], "type": c["type"], "shape": c["shape"],
-                             "through": list(through), "applied_by": op["kind"], "inputs": kinds,
-                             "dynamic": ("DEQUANTIZE" not in through and op["kind"] in DYNAMIC_KINDS
-                                         and any(k in FLOATS for k in kinds))})
+                out.append({"tensor": t, "constant": c, "through": list(through), "op": i, "matrix": tensor,
+                            "others": others})
+    return out
+
+
+def readers_of(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """For every quantised matrix of ``graph`` (``read_graph``): the operators that only pass it on
+    (``WEIGHT_TRANSFORMS``), the operator that applies it, and the types of that operator's other inputs.
+    ``dynamic`` is true where the matrix reaches one of ``DYNAMIC_KINDS`` still quantised (no DEQUANTIZE on the
+    way) and that operator has a float input: there the engine quantises the input to 8 bits."""
+    types = {t: info["type"] for t, info in graph.get("tensors", {}).items()}
+    rows = []
+    for a in _applications(graph):
+        c, op = a["constant"], graph["ops"][a["op"]]
+        kinds = [types.get(x, "?") for x in a["others"]]
+        rows.append({"subgraph": graph["index"], "name": c["name"], "type": c["type"], "shape": c["shape"],
+                     "through": a["through"], "applied_by": op["kind"], "inputs": kinds,
+                     "dynamic": ("DEQUANTIZE" not in a["through"] and op["kind"] in DYNAMIC_KINDS
+                                 and any(k in FLOATS for k in kinds))})
     return rows
 
 
@@ -2018,6 +2065,267 @@ def render_readers(result: dict[str, Any]) -> str:
     lines += ["", "Operators of the signatures' graphs: " + ", ".join(f"{k} {v}" for k, v in
                                                                     result["operators"].items()) + "."]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# The drafter's activations as the graph quantises them (Section 11.17)
+# ---------------------------------------------------------------------------------------------
+
+def module_of(source: str) -> str:
+    """The module of Transformers' drafter that applies a matrix: its key without ``.weight``; the token table,
+    tied, as the output layer ``lm_head``."""
+    if source in TABLE_KEYS:
+        return "lm_head"
+    if not source.endswith(".weight"):
+        raise ValueError(f"{source} is not a matrix's key")
+    return source[: -len(".weight")]
+
+
+def _params(graph: dict[str, Any], t: int) -> dict[str, Any]:
+    info = graph["tensors"].get(t, {})
+    q = info.get("quantisation")
+    out = {"tensor": t, "name": info.get("name", "?"), "type": info.get("type", "?")}
+    if q:
+        out.update(scale=q["scale"], zero_point=q["zero_point"] or [0] * len(q["scale"]), dimension=q["dimension"])
+    return out
+
+
+def _same_params(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return (a["type"], a.get("scale"), a.get("zero_point")) == (b["type"], b.get("scale"), b.get("zero_point"))
+
+
+def _side(graph: dict[str, Any], t: int, producer: dict[int, int], consumers: dict[int, list[int]],
+          backward: bool) -> dict[str, Any]:
+    """One side of an application: the tensor ``t`` the operator reads (``backward``) or writes, how it is stored,
+    and the chain of tensors that hold the same numbers (through ``SHAPE_ONLY`` operators: back to the operator
+    that made the input, or on to every operator that reads the output). ``ends`` are the kinds of the operators
+    at the chain's far end (``graph input`` where an input comes from outside); ``static`` is true for an 8-bit
+    tensor with one scale; ``consistent`` is true if every tensor of the chain has the same type, scale and zero
+    point."""
+    first = _params(graph, t)
+    chain, ends = [first], []
+    frontier = [t]
+    while frontier:
+        tensor = frontier.pop(0)
+        if backward:
+            i = producer.get(tensor)
+            if i is None:
+                ends.append("graph input" if tensor in graph.get("inputs", []) else "constant or nothing")
+                continue
+            op = graph["ops"][i]
+            inputs = _variable_inputs(graph, op)
+            if op["kind"] in SHAPE_ONLY and len(inputs) == 1:
+                chain.insert(0, _params(graph, inputs[0]))
+                frontier.append(inputs[0])
+            else:
+                ends.append(op["kind"])
+        else:
+            readers = consumers.get(tensor, [])
+            if not readers:
+                ends.append("graph output" if tensor in graph.get("outputs", []) else "nothing")
+            for i in readers:
+                op = graph["ops"][i]
+                if op["kind"] in SHAPE_ONLY:
+                    for x in op["outputs"]:
+                        chain.append(_params(graph, x))
+                        frontier.append(x)
+                else:
+                    ends.append(op["kind"])
+    static = first["type"] == "INT8" and len(first.get("scale") or []) == 1
+    return {**first, "chain": [c["tensor"] for c in chain], "ends": sorted(set(ends)),
+            "static": static, "consistent": all(_same_params(first, c) for c in chain)}
+
+
+def quantisation_points(graph: dict[str, Any], sources: dict[int, str]) -> list[dict[str, Any]]:
+    """Every application of a mapped matrix in ``graph`` (``sources``: a matrix's buffer -> its Transformers key,
+    from the mapping) with its activation input and output (``_side``). An application with other than one
+    variable input besides the matrix is kept and marked, never guessed at."""
+    producer, consumers = _links(graph)
+    points = []
+    for a in _applications(graph):
+        source = sources.get(a["constant"]["buffer"])
+        if source is None:
+            continue
+        op = graph["ops"][a["op"]]
+        row = {"subgraph": graph["index"], "op": a["op"], "kind": op["kind"], "source": source,
+               "module": module_of(source), "matrix": a["constant"]["name"], "through": a["through"]}
+        if len(a["others"]) != 1 or len(op["outputs"]) != 1:
+            row["problem"] = (f"{op['kind']} has {len(a['others'])} variable inputs besides the matrix and "
+                              f"{len(op['outputs'])} outputs")
+            points.append(row)
+            continue
+        row["input"] = _side(graph, a["others"][0], producer, consumers, backward=True)
+        row["output"] = _side(graph, op["outputs"][0], producer, consumers, backward=False)
+        points.append(row)
+    return points
+
+
+def representable(scale: float, zero_point: int) -> tuple[float, float]:
+    """The values an 8-bit activation of this scale and zero point can hold."""
+    return scale * (ACTIVATION_QMIN - zero_point), scale * (ACTIVATION_QMAX - zero_point)
+
+
+def _module_sides(points: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Per module, each side as e1_static reads it: ``{"scale", "zero_point", "low", "high"}`` for a static 8-bit
+    side, ``{"dynamic": true}`` for a float input that a quantised matrix reads (the engine quantises it per vector,
+    e1_count.qd8), null for a float output; and the problems that keep a module from being simulated or written."""
+    modules: dict[str, dict[str, Any]] = {}
+    problems = []
+    for point in points:
+        if "problem" in point:
+            problems.append(f"{point['module']}: {point['problem']}")
+            continue
+        entry: dict[str, Any] = {}
+        for side in ("input", "output"):
+            x = point[side]
+            if x["static"]:
+                if not x["consistent"]:
+                    problems.append(f"{point['module']} {side}: its chain of tensors does not share one quantisation")
+                low, high = representable(x["scale"][0], x["zero_point"][0])
+                entry[side] = {"scale": x["scale"][0], "zero_point": x["zero_point"][0], "low": low, "high": high,
+                               "tensors": x["chain"], "subgraph": point["subgraph"]}
+            elif x["type"] in FLOATS:
+                entry[side] = {"dynamic": True} if side == "input" else None
+            else:
+                problems.append(f"{point['module']} {side}: a {x['type']} activation with "
+                                f"{len(x.get('scale') or [])} scales (not simulated)")
+                entry[side] = {"unsupported": x["type"]}
+        if point["module"] in modules and modules[point["module"]] != entry:
+            problems.append(f"{point['module']}: applied in more than one place with other quantisations")
+        modules[point["module"]] = entry
+    return modules, problems
+
+
+def ranges(model: Path, mapping: dict[str, Any]) -> dict[str, Any]:
+    """How the drafter's graph quantises its activations: every application of a mapped matrix, every subgraph,
+    with its input and output (``quantisation_points``), per module of Transformers' drafter (``_module_sides``,
+    what ``e1_static`` and ``patch --ranges`` read), and the graph's inputs as they are stored."""
+    if mapping.get("version") != MAPPING_VERSION:
+        raise ValueError(f"the mapping is of version {mapping.get('version')}, not {MAPPING_VERSION}: run relate "
+                         "again")
+    sources = {m["buffer"]: x["source"] for m in mapping["mapping"] for x in m["sources"] if x["kind"] == "matrix"}
+    with drafter_section(model) as (section, view, tfl_model):
+        if mapping.get("section_sha256") != section["sha256"]:
+            raise ValueError("the mapping was made for another file (its drafter section's SHA-256 differs)")
+        graphs = {s: read_graph(view, tfl_model, s) for s in range(tfl_model.SubgraphsLength())}
+        signatures = signature_subgraphs(tfl_model)
+    points = [p for s in sorted(graphs) for p in quantisation_points(graphs[s], sources)]
+    modules, problems = _module_sides(points)
+    inputs = [{"subgraph": s, **_params(graphs[s], t)} for s in signatures for t in graphs[s]["inputs"]]
+    return {"version": 1, "what": "how the drafter's graph quantises its activations (docs/e1.md, Section 11.17)",
+            "model": str(model), "section": section["index"], "section_sha256": section["sha256"],
+            "signatures": signatures, "points": points, "modules": modules, "inputs": inputs, "problems": problems}
+
+
+def _range_text(side: dict[str, Any] | None) -> str:
+    if side is None:
+        return "float"
+    if side.get("dynamic"):
+        return "float, 8 bits per vector in the engine"
+    if "unsupported" in side:
+        return f"{side['unsupported']} (not read)"
+    return f"[{side['low']:.4g}, {side['high']:.4g}] (scale {side['scale']:.4g}, zero point {side['zero_point']})"
+
+
+def render_ranges(result: dict[str, Any]) -> str:
+    modules = result["modules"]
+    static = sum(1 for m in modules.values() for side in m.values() if side and "scale" in side)
+    lines = ["# How the drafter's graph quantises its activations (docs/e1.md, Section 11.17)", "",
+             f"`{result['model']}`, section {result['section']}: {len(result['points'])} applications of a mapped "
+             f"matrix, {len(modules)} modules of Transformers' drafter, {static} sides held in 8 bits with one "
+             "scale and zero point fixed in the file (static: the engine uses these numbers for every input).", "",
+             "| module | input | output | input made by | output read by |", "|---|---|---|---|---|"]
+    by_module = {p["module"]: p for p in result["points"] if "problem" not in p}
+    for name, m in modules.items():
+        point = by_module.get(name, {})
+        made = ", ".join(point.get("input", {}).get("ends", [])) or "--"
+        read = ", ".join(point.get("output", {}).get("ends", [])) or "--"
+        lines.append(f"| {name} | {_range_text(m.get('input'))} | {_range_text(m.get('output'))} | {made} | {read} |")
+    lines += ["", "| the graph's input | type | scale | zero point |", "|---|---|---|---|"]
+    for x in result["inputs"]:
+        scale = ", ".join(f"{v:.4g}" for v in x.get("scale", [])) or "--"
+        zero = ", ".join(str(v) for v in x.get("zero_point", [])) or "--"
+        lines.append(f"| {x['name']} | {x['type']} | {scale} | {zero} |")
+    lines += ["", "Problems: " + ("; ".join(result["problems"]) if result["problems"] else "none") + "."]
+    return "\n".join(lines)
+
+
+def activation_positions(view: memoryview, model: Any) -> dict[tuple[int, int], dict[str, Any]]:
+    """Where every activation tensor's quantisation is stored in the section: per (subgraph, tensor) the byte
+    positions of its scales (float32) and zero points (int64) and how many of each."""
+    _, _, tfl = _schema()
+    base = _address(np.frombuffer(view, dtype=np.uint8, count=1))
+    out: dict[tuple[int, int], dict[str, Any]] = {}
+    for s in range(model.SubgraphsLength()):
+        sub = model.Subgraphs(s)
+        for j in range(sub.TensorsLength()):
+            tensor = sub.Tensors(j)
+            if _weight_bytes(_storage(model, tensor)):
+                continue
+            q = tensor.Quantization()
+            if q is None or not 0 < q.ScaleLength() <= ACTIVATION_SCALES:
+                continue
+            row = {"scale_position": _address(q.ScaleAsNumpy()) - base, "scales": int(q.ScaleLength()),
+                   "zero_points": int(q.ZeroPointLength())}
+            if q.ZeroPointLength():
+                row["zero_point_position"] = _address(q.ZeroPointAsNumpy()) - base
+            out[(s, j)] = row
+    return out
+
+
+def calibrated(low: float, high: float) -> tuple[float, int]:
+    """The scale and zero point of an 8-bit activation over [low, high] by TFLite's rule for post-training
+    quantisation: the range made to hold 0, 255 steps across it, the zero point the integer nearest to where 0
+    falls, inside [-128, 127]."""
+    low, high = min(float(low), 0.0), max(float(high), 0.0)
+    if high - low <= 0:
+        return 1.0, 0
+    scale = (high - low) / (ACTIVATION_QMAX - ACTIVATION_QMIN)
+    zero = int(np.clip(np.rint(ACTIVATION_QMIN - low / scale), ACTIVATION_QMIN, ACTIVATION_QMAX))
+    return float(np.float32(scale)), zero
+
+
+def _range_writes(view: memoryview, model: Any, mapping: dict[str, Any], given: dict[str, Any]
+                  ) -> tuple[list[tuple[int, bytes]], list[dict[str, Any]]]:
+    """The writes that give the activations of the modules in ``given`` (``ranges.json``'s form; e1_static writes
+    one for a drafter's own activations) their scale and zero point, in every tensor of each side's chain. A side
+    is written only where the file holds it static and consistent, as one float32 scale and one int64 zero point;
+    anything else refuses."""
+    sources = {m["buffer"]: x["source"] for m in mapping["mapping"] for x in m["sources"] if x["kind"] == "matrix"}
+    graphs = {s: read_graph(view, model, s) for s in range(model.SubgraphsLength())}
+    points = [p for s in sorted(graphs) for p in quantisation_points(graphs[s], sources)]
+    modules, problems = _module_sides(points)
+    positions = activation_positions(view, model)
+    unknown = sorted(set(given["modules"]) - set(modules))
+    if unknown:
+        raise ValueError("the ranges name modules the file does not apply: " + ", ".join(unknown[:5]))
+    writes, rows = [], []
+    for name, sides in given["modules"].items():
+        for side, new in sides.items():
+            if not new or "scale" not in new:
+                continue
+            have = modules[name].get(side)
+            if not have or "scale" not in have:
+                raise ValueError(f"{name} {side}: the file does not hold it as a static 8-bit activation")
+            if any(name in x and side in x for x in problems):
+                raise ValueError(f"{name} {side}: " + "; ".join(x for x in problems if name in x))
+            scale, zero = float(new["scale"]), int(new["zero_point"])
+            if not (scale > 0 and math.isfinite(scale) and ACTIVATION_QMIN <= zero <= ACTIVATION_QMAX):
+                raise ValueError(f"{name} {side}: scale {scale} and zero point {zero} are not an 8-bit quantisation")
+            for t in have["tensors"]:
+                where = positions.get((have["subgraph"], t))
+                if where is None or where["scales"] != 1 or where["zero_points"] not in (0, 1):
+                    raise ValueError(f"{name} {side}: tensor {t} does not store one scale and one zero point")
+                writes.append((where["scale_position"], np.asarray([scale], dtype="<f4").tobytes()))
+                if where["zero_points"] == 1:
+                    writes.append((where["zero_point_position"], np.asarray([zero], dtype="<i8").tobytes()))
+                elif zero != 0:
+                    raise ValueError(f"{name} {side}: tensor {t} stores no zero point, and the new one is {zero}")
+            rows.append({"module": name, "side": side, "tensors": len(have["tensors"]),
+                         "old": [have["low"], have["high"]], "old_scale": have["scale"],
+                         "old_zero_point": have["zero_point"], "new": list(representable(scale, zero)),
+                         "new_scale": scale, "new_zero_point": zero})
+    return writes, rows
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2126,9 +2434,13 @@ def _verdict(low: float, high: float, above: str, below: str) -> str:
 S1_BAND = (0.90, 1.10)             # S1 of Section 11.15: where s(the same function) / s(Google's file) must lie
 
 
+V3_FLOOR = 1.10                     # V3 of Section 11.17: a copy drafts in the engine if its tokens per round lie above
+
+
 def read_engine(runs: dict[str, Path], reference: str = "google", control: str = "control",
-                compare_pair: tuple[str, str] = ("a2", "a1"), resamples: int = 10_000, seed: int = 0,
-                same: Sequence[str] = ("sym",)) -> dict[str, Any]:
+                compare_pairs: Sequence[tuple[str, str]] = (("a2", "a1"), ("a2-cal", "a1-cal")),
+                resamples: int = 10_000, seed: int = 0, same: Sequence[str] = ("sym",),
+                drafting: Sequence[str] = ("a1-cal", "a2-cal")) -> dict[str, Any]:
     """The engine test's rules E1 to E4 (docs/e1.md, Section 11.14) over runs of ``e1_litert.py`` with the modes
     ``off`` and ``on``, one per file (``reference``: Google's file; ``control``: the copy whose drafts are wrong;
     the other tags: copies that hold a drafter). Every rate is the runtime's decode rate, summed over the prompts
@@ -2140,13 +2452,17 @@ def read_engine(runs: dict[str, Path], reference: str = "google", control: str =
       (the patch touches the drafter only).
     - E2 (the patched bytes are what the engine runs): s(control) / s(reference) lies clearly below 1; if it does
       not, E3 and E4 are not read.
-    - E3 (the reading): s(a2) / s(a1), clearly above 1, clearly below, or not resolved.
+    - E3 (the reading): s(a2) / s(a1), clearly above 1, clearly below, or not resolved; the same for every pair of
+      ``compare_pairs`` whose two runs exist (the calibrated copies of Section 11.17: a2-cal over a1-cal).
     - E4 (described): tokens per round of a file, s(file) / s(control), which holds if a round costs the same
       whatever it accepts and the control accepts nothing; and s(copy) / s(reference).
     - S1 (Section 11.15; the tags in ``same`` and those that begin with one of them and a hyphen, ``sym`` and
       ``sym-units``: copies that hold the reference's own drafter written again by the route as the same function
       in other numbers): s(copy) / s(reference). The interval inside ``S1_BAND``: the
-      route keeps the drafter. The interval below the band: it does not. Otherwise: not resolved."""
+      route keeps the drafter. The interval below the band: it does not. Otherwise: not resolved.
+    - V3 (Section 11.17; the tags in ``drafting``, the calibrated copies): the copy's tokens per round (E4's
+      description) lie above ``V3_FLOOR``: it drafts in the engine; at or below 1.0 (its interval's top): it drafts
+      nothing; otherwise not resolved."""
     from chat_vpa.e0_report import paired_bootstrap
 
     loaded = {tag: _engine_run(Path(path)) for tag, path in runs.items()}
@@ -2194,8 +2510,8 @@ def read_engine(runs: dict[str, Path], reference: str = "google", control: str =
 
     ratio(control, reference, "the control is NOT slower than Google's file: the patched bytes are not shown to "
           "be what the engine runs", "the control is clearly slower: the engine runs the patched bytes", "E2")
-    ratio(*compare_pair, f"{compare_pair[0]}'s copy pays over {compare_pair[1]}'s clearly",
-          f"{compare_pair[0]}'s copy costs against {compare_pair[1]}'s clearly", "E3")
+    for a, b in compare_pairs:
+        ratio(a, b, f"{a}'s copy pays over {b}'s clearly", f"{a}'s copy costs against {b}'s clearly", "E3")
     for tag in usable:
         if any(tag == x or tag.startswith(x + "-") for x in same) and tag not in (reference, control):
             ci = interval(columns(tag) + columns(reference), _ratio_of_rate_ratios)
@@ -2216,6 +2532,15 @@ def read_engine(runs: dict[str, Path], reference: str = "google", control: str =
         for tag in usable:
             if tag != control:
                 out["tokens_per_round"][tag] = interval(columns(tag) + columns(control), _ratio_of_rate_ratios)
+    out["v3"] = {}
+    for tag in drafting:
+        tau = out["tokens_per_round"].get(tag)
+        if tau is None:
+            continue
+        out["v3"][tag] = {"tokens_per_round": tau, "reading": (
+            f"above {V3_FLOOR:.2f}: {tag} drafts in the engine" if tau["low"] > V3_FLOOR
+            else f"at or below 1: {tag} drafts nothing that the engine accepts" if tau["high"] <= 1.0
+            else f"not resolved (the interval is not above {V3_FLOOR:.2f})")}
     e2 = next((x for x in out["ratios"] if x["rule"] == "E2"), None)
     out["e2"] = ("not checked: no run of the control" if e2 is None
                  else "holds" if e2["ratio"]["high"] < 1.0 else "does not hold")
@@ -2259,11 +2584,16 @@ def render_engine(r: dict[str, Any]) -> str:
         c = x["ratio"]
         lines.append(f"- {x['rule']}: s({x['numerator']}) / s({x['denominator']}) = {c['point']:.3f} "
                      f"[{c['low']:.3f}, {c['high']:.3f}]: {x['reading']}.")
+    for tag, x in r.get("v3", {}).items():
+        t = x["tokens_per_round"]
+        lines.append(f"- V3: tokens per round of {tag} = {t['point']:.2f} [{t['low']:.2f}, {t['high']:.2f}]: "
+                     f"{x['reading']}.")
     if r["e2"] != "holds":
         lines.append(f"- E2 {r['e2']}" + (": by the rule, E3 and E4 are not read." if r["e2"] == "does not hold"
-                                           else "; E3 and E4 stand without it."))
+                                           else "; E3 and E4 stand without it.")
+                     + (" Nor is V3." if r["e2"] == "does not hold" and r.get("v3") else ""))
     lines += ["", "Tokens per round hold if a round costs the same whatever it accepts and the control accepts "
-              "nothing; they are described, not read by a rule."]
+              "nothing; they are described, not read by a rule, but for V3 (Section 11.17)."]
     return "\n".join(lines)
 
 
@@ -2302,6 +2632,9 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--noise", type=float, default=0.0,
                    help="Gaussian noise of this relative size on every 4-bit weight, before quantisation")
     w.add_argument("--seed", type=int, default=0, help="of --symmetry's permutations and of --noise")
+    w.add_argument("--ranges", type=Path, default=None,
+                   help="a ranges.json (ranges, or e1_static calibrate): write these activations' scales and zero "
+                        "points too (Section 11.17)")
     w.add_argument("--out", type=Path, required=True, help="the new .litertlm file (its report beside it)")
     x = sub.add_parser("extract")
     x.add_argument("--model", type=Path, required=True)
@@ -2316,6 +2649,10 @@ def main(argv: list[str] | None = None) -> int:
     y = sub.add_parser("readers")
     y.add_argument("--model", type=Path, required=True)
     y.add_argument("--out", type=Path, required=True)
+    z = sub.add_parser("ranges")
+    z.add_argument("--model", type=Path, required=True)
+    z.add_argument("--mapping", type=Path, required=True, help="relate's mapping.json")
+    z.add_argument("--out", type=Path, required=True, help="ranges.json and ranges.md go here")
     e = sub.add_parser("read-engine")
     e.add_argument("--run", action="append", required=True, metavar="TAG=DIR",
                    help="a run of e1_litert.py with the modes off and on (google=..., a1=..., a2=..., control=...)")
@@ -2344,8 +2681,9 @@ def main(argv: list[str] | None = None) -> int:
             text = render_codec(result)
         elif args.command == "patch":
             mapping = json.loads(args.mapping.read_text(encoding="utf-8")) if args.mapping else None
+            given = json.loads(args.ranges.read_text(encoding="utf-8")) if args.ranges else None
             result = patch(args.model, args.out, args.weights, mapping, args.null, args.shared, args.int4,
-                           args.control, args.own, args.symmetry, args.noise, args.seed)
+                           args.control, args.own, args.symmetry, args.noise, args.seed, given)
             name, text = "patch", render_patch(result)
             args.out = args.out.parent
         elif args.command == "extract":
@@ -2356,6 +2694,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "readers":
             result, name = readers(args.model), "readers"
             text = render_readers(result)
+        elif args.command == "ranges":
+            mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
+            result, name = ranges(args.model, mapping), "ranges"
+            text = render_ranges(result)
         elif args.command == "read-engine":
             runs = dict(item.split("=", 1) for item in args.run)
             result, name = read_engine({tag: Path(path) for tag, path in runs.items()}), "engine"

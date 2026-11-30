@@ -52,9 +52,11 @@ class BlockBatch:
     kinds: list[str]
 
 
-def collate_blocks(examples: Sequence[Example], block_size: int, eos_id: int) -> BlockBatch:
+def collate_blocks(examples: Sequence[Example], block_size: int, eos_id: int, require_eos: bool = True) -> BlockBatch:
     """Examples -> blocks. An example of ``length`` canvas tokens (its <eos> included) has ceil(length / Bk)
-    blocks; shorter examples are padded with blocks marked invalid."""
+    blocks; shorter examples are padded with blocks marked invalid. ``require_eos=False`` (E1's B1, docs/e1.md
+    Section 11.17) takes canvases that end otherwise, in a chat turn's stop token or at a block boundary of a
+    response the budget ended; the slots after the canvas are the <eos> filling as before."""
     if block_size < 1 or not examples:
         raise ValueError("need block_size >= 1 and at least one example")
     counts = [math.ceil(len(ex.canvas_ids) / block_size) for ex in examples]
@@ -65,8 +67,9 @@ def collate_blocks(examples: Sequence[Example], block_size: int, eos_id: int) ->
     valid = torch.zeros(b, m, dtype=torch.bool)
     clean_rows: list[list[int]] = []
     for row, (ex, blocks) in enumerate(zip(examples, counts, strict=True)):
-        if len(ex.prompt_ids) < 2 or not ex.canvas_ids or ex.canvas_ids[-1] != eos_id:
-            raise ValueError("an example needs a prompt of at least two tokens and a canvas that ends in <eos>")
+        if len(ex.prompt_ids) < 2 or not ex.canvas_ids or (require_eos and ex.canvas_ids[-1] != eos_id):
+            raise ValueError("an example needs a prompt of at least two tokens and a canvas that ends in <eos>"
+                             if require_eos else "an example needs a prompt of at least two tokens and a canvas")
         response = [*ex.canvas_ids, *([eos_id] * (blocks * block_size - len(ex.canvas_ids)))]
         sequence = [*ex.prompt_ids, *response]                                     # y, 0-based positions
         first = len(ex.prompt_ids) - 1                                             # a_0: the last prompt token

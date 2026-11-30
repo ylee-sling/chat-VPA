@@ -48,6 +48,7 @@ import argparse
 import contextlib
 import gc
 import json
+import math
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -112,6 +113,7 @@ def acceptance_profile(hits: Sequence[Sequence[Sequence[bool]]], count: int) -> 
 # Where a quantised matrix of the drafter takes its input, by group: the input projection; every query, output,
 # gate-and-up and down projection; and the final norm's output, which the token table and the output projection read.
 ENGINE_GROUPS = ("pre", "q", "o", "mlp", "down", "out")
+GROUP_ORDER = ("pre", "q", "o", "mlp", "down", "post", "other")          # e1_static.group_of's, for the report
 
 
 def qd8(x: Tensor) -> Tensor:
@@ -189,11 +191,14 @@ def _is_out_of_memory(error: BaseException) -> bool:
 
 def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, examples: Sequence[dict[str, Any]],
                   lengths: Sequence[int], batch_size: int, pad_id: int, vocab_chunk: int = 1_024,
-                  engine: Sequence[str] | None = None) -> dict[str, Any]:
+                  engine: Sequence[str] | None = None, static: dict[str, Any] | None = None) -> dict[str, Any]:
     """One drafter's counts along the examples (``e1_train.prepare``'s output); a batch that runs out of GPU memory
     is counted again in batches of half the size. With ``engine`` (groups of ``ENGINE_GROUPS``) the drafter
-    computes inside ``engine_activations``: its counts are then the LiteRT graph's arithmetic as far as that
-    reaches, and only its choice over the whole vocabulary is reported."""
+    computes inside ``engine_activations``; with ``static`` (``{"name", "path", "modules"}``, a ranges file) inside
+    ``e1_static.static_activations``: its counts are then the LiteRT graph's arithmetic as far as that reaches, and
+    only its choice over the whole vocabulary is reported."""
+    if engine and static:
+        raise ValueError("a count simulates either the dynamic or the static 8-bit activations, not both")
     from transformers import Gemma4AssistantForCausalLM
 
     from chat_vpa.e1_train import choice_hits, cluster_map, load_realiser, tokens_per_cycle
@@ -206,7 +211,15 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
     seen: dict[str, dict[str, float]] = {}
     while True:
         try:
-            with engine_activations(drafter, engine) if engine else contextlib.nullcontext({}) as seen:
+            if static:
+                from chat_vpa.e1_static import static_activations
+
+                context: Any = static_activations(drafter, static["modules"])
+            elif engine:
+                context = engine_activations(drafter, engine)
+            else:
+                context = contextlib.nullcontext({})
+            with context as seen:
                 hits, overall, sums = choice_hits(target, drafter, module, count, examples, size, pad_id, device,
                                                   vocab_chunk, clusters)
             break
@@ -232,7 +245,20 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
            **counted(hits, "clustered"), "whole_vocabulary": counted(overall, "overall"),
            # A LiteRT drafter read into Transformers (e1_p3_route.as_transformers) has the template's centroid
            # layer, not one of its own: only its choice over the whole vocabulary is its own.
-           "clustered_is_its_own": not engine and not (Path(path) / "extracted.json").exists()}
+           "clustered_is_its_own": not engine and not static and not (Path(path) / "extracted.json").exists()}
+    if static:
+        from chat_vpa.e1_static import group_of
+
+        sides: dict[str, dict[str, float]] = {}
+        for (name, side), t in seen.items():
+            key = f"{group_of(name)} {side}"
+            x = sides.setdefault(key, {"n": 0.0, "clipped": 0.0, "sse": 0.0, "ssv": 0.0})
+            for k in x:
+                x[k] += t[k]
+        out["static"] = {"name": static["name"], "ranges": static["path"], "sides": {
+            key: {"values": int(x["n"]), "clipped": x["clipped"] / x["n"] if x["n"] else None,
+                  "relative_error": math.sqrt(x["sse"] / x["ssv"]) if x["ssv"] else None}
+            for key, x in sorted(sides.items())}}
     if engine:
         out["engine"] = {"groups": list(engine), "inputs": {
             g: {"vectors": int(t["n"]), "relative_error": t["error"] / t["n"] if t["n"] else None,
@@ -345,6 +371,7 @@ def render(result: dict[str, Any]) -> str:
                 else f"sequential, {c['depths']} depths")
         if not c.get("clustered_is_its_own", True):
             why = ("counted with 8-bit inputs, as the LiteRT graph computes" if c.get("engine")
+                   else "counted with the 8-bit activations of a ranges file" if c.get("static")
                    else "its centroid layer is the template's, not its own")
             lines.append(f"| {label} | {kind} | " + " | ".join("--" for _ in lengths)
                          + f" | -- ({why}: see the next table) |")
@@ -399,6 +426,23 @@ def render(result: dict[str, Any]) -> str:
         lines += ["", "(pre: the input projection's input; q, o, mlp, down: the query, output, gate-and-up and down "
                   "projections' inputs, all layers; out: the final norm's output, read by the token table and the "
                   "output projection.)"]
+    statics = {label: c["static"] for label, c in counts.items() if c.get("static")}
+    if statics:
+        keys = sorted({k for x in statics.values() for k in x["sides"]},
+                      key=lambda k: (GROUP_ORDER.index(k.split()[0]) if k.split()[0] in GROUP_ORDER else 99, k))
+        lines += ["", "Drafters marked `+NAME` compute with every static 8-bit activation of a ranges file (Section "
+                  "11.17: the scale and zero point the graph fixes for each module's input and output; the table's "
+                  "input in 8 bits per vector; the keys, the values and the attention itself stay Transformers'). Per "
+                  "group and side: the share of values outside the range (clipped), with the relative error of what "
+                  "is handed on in brackets.", "",
+                  "| drafter | ranges | " + " | ".join(keys) + " |", "|---|---|" + "---|" * len(keys)]
+        for label, x in statics.items():
+            cells = []
+            for k in keys:
+                v = x["sides"].get(k)
+                cells.append("--" if not v or v["clipped"] is None
+                             else f"{100 * v['clipped']:.2f}% ({v['relative_error']:.3f})")
+            lines.append(f"| {label} | {x['ranges']} | " + " | ".join(cells) + " |")
     if result["comparisons"]:
         lines += ["", "| later - earlier | G | tokens per cycle | which way |", "|---|---|---|---|"]
         for x in result["comparisons"]:
@@ -445,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--engine", action="append", default=[], metavar="LABEL[:GROUP,...]",
                    help="count that drafter a second time as LABEL+qd8, with the inputs of its quantised matrices in "
                         f"8 bits (Section 11.16; groups: {', '.join(ENGINE_GROUPS)}; default all); repeatable")
+    p.add_argument("--static", action="append", default=[], metavar="LABEL=NAME:PATH",
+                   help="count that drafter a second time as LABEL+NAME, with every static 8-bit activation of the "
+                        "ranges file PATH (e1_p3_route ranges, e1_static calibrate; Section 11.17); repeatable")
     p.add_argument("--pairs", nargs="+", default=None, metavar="LATER:EARLIER",
                    help="compare only these pairs (default: every later drafter with every earlier one)")
     p.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
@@ -469,6 +516,18 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"--engine {spec}: the groups are {', '.join(ENGINE_GROUPS)}")
         name = f"{label}+qd8" + ("" if groups == ENGINE_GROUPS else ":" + ",".join(groups))
         engines.setdefault(label, []).append((name, groups))
+    statics: dict[str, list[dict[str, Any]]] = {}
+    for spec in args.static:
+        label, _, rest = spec.partition("=")
+        name, _, path = rest.partition(":")
+        if label not in drafters:
+            raise SystemExit(f"--static names {label}, which no --drafter gives")
+        if not name or not path:
+            raise SystemExit(f"--static takes LABEL=NAME:PATH, not {spec!r}")
+        from chat_vpa.e1_static import read_ranges
+
+        statics.setdefault(label, []).append({"name": f"{label}+{name}", "path": path,
+                                              "modules": read_ranges(path)["modules"]})
     pairs = None
     if args.pairs:
         pairs = [tuple(x.rsplit(":", 1)) for x in args.pairs]       # a label may hold a colon: a1+qd8:down
@@ -498,6 +557,9 @@ def main(argv: list[str] | None = None) -> int:
         for name, groups in engines.get(label, []):
             counts[name] = count_drafter(target, path, dtype, device, examples, sorted(set(args.lengths)),
                                          args.batch_size, pad_id, engine=groups)
+        for spec in statics.get(label, []):
+            counts[spec["name"]] = count_drafter(target, path, dtype, device, examples, sorted(set(args.lengths)),
+                                                 args.batch_size, pad_id, static=spec)
         print(f"  {label}: " + ", ".join(f"G={g} {v:.3f}" for g, v in counts[label]["tokens_per_cycle"].items()),
               file=sys.stderr, flush=True)
     beside = []

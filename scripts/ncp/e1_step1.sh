@@ -53,6 +53,19 @@
 #                                         L4 (ar, A1, A2 and A3-0 at their best G of the float32 tables) and float32
 #                                         on the CPU (A3-0 at G = 2, 4, 6, 8); about an hour each, predicted;
 #                                         show-a3 prints their readings
+#   bash scripts/ncp/e1_step1.sh count-static
+#                                         Section 11.17, in tmux (session e1-count): the activation ranges of the
+#                                         drafter's graph (bash scripts/ncp/e1_p3.sh ranges reads them), each
+#                                         drafter's own ranges calibrated on the first CALIBRATION training rollouts,
+#                                         every drafter counted with the file's ranges and with its own on the float
+#                                         target, and rules V1 and V2 read (runs/e1-step1/count/static/decision.json);
+#                                         under an hour of the GPU, predicted (show-static: the reports)
+#   bash scripts/ncp/e1_step1.sh b1       B1 (Sections 11.6, 11.17; the author's decision of 30 November 2026), in
+#                                         tmux (session e1-b1): B1_TIMING steps of its trainer, which give its
+#                                         projected hours; the whole run only if they are at most B1_MAX_HOURS
+#                                         (otherwise it stops and says so); then S14's count along the float32
+#                                         table's continuations of the development prompts. 20 to 35 hours of the
+#                                         L4, predicted. show-b1: where it stands, and the count once it exists
 #
 # A2's parts, each skipped once done, so the command can be given again after a failure:
 #   rollouts  chat_vpa/e1_rollouts.py: the training prompts 0 to 99,999 (resuming after the timing run's first
@@ -99,9 +112,12 @@
 #   CPU_MAX_NEW [128]   CPU_ARMS ["ar a1:2 a2:2 a1:4 a2:4"]   VLLM_LENGTHS ["2 4 6 8"]   VLLM_TIMEOUT [7200]
 #   EXTRA_DECODE [], EXTRA_VLLM [] (dry runs)   A3_PARTS ["breakeven train count"]   STEP0 [runs/e1-step0]
 #   EXTRA_COUNT [] (dry runs)   P3 [runs/e1-p3] (count-litert: where e1_p3.sh selftest wrote the LiteRT drafter)
+#   CALIBRATION [200] (count-static: training rollouts the own ranges are calibrated on)   EXTRA_STATIC [] (dry runs)
+#   B1_TIMING [100]   B1_MAX_HOURS [35] (the upper end of B1's predicted cost, Section 11.8)   EXTRA_B1 [] (more
+#   --set KEY=VALUE for a new B1 run; dry runs)   B1_DISK_GIB [12] (free disk B1's checkpoints need)
 # A part that has finished is skipped. Never shuts the server down. Do not git pull while it runs.
 set -euo pipefail
-PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3 HELD_GROUPS"
+PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3 HELD_GROUPS CALIBRATION EXTRA_STATIC B1_TIMING B1_MAX_HOURS EXTRA_B1 B1_DISK_GIB"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -136,7 +152,8 @@ case "$ACTION" in
   a3-measure|run-a3-measure) SESSION="${SESSION:-e1-a3m}" ;;
   a3-oracle|run-a3-oracle)   SESSION="${SESSION:-e1-a3o}" ;;
   a3-predict|run-a3-predict) SESSION="${SESSION:-e1-a3p}" ;;
-  count-litert|run-count-litert|count-held|run-count-held) SESSION="${SESSION:-e1-count}" ;;
+  count-litert|run-count-litert|count-held|run-count-held|count-static|run-count-static) SESSION="${SESSION:-e1-count}" ;;
+  b1|run-b1|show-b1) SESSION="${SESSION:-e1-b1}" ;;
   a3-tables|run-a3-tables) SESSION="${SESSION:-e1-a3t}" ;;
   *)                 SESSION="${SESSION:-e1-timing}" ;;
 esac
@@ -153,6 +170,13 @@ A3P="$OUT/a3"
 MEASURE="$OUT/measure"
 P3="$(runs_dir "${P3:-runs/e1-p3}")"
 HELD_GROUPS="${HELD_GROUPS-pre q o mlp down out}"
+CALIBRATION="${CALIBRATION:-200}"
+EXTRA_STATIC="${EXTRA_STATIC:-}"
+B1="$OUT/b1"
+B1_TIMING="${B1_TIMING:-100}"
+B1_MAX_HOURS="${B1_MAX_HOURS:-35}"
+EXTRA_B1="${EXTRA_B1:-}"
+B1_DISK_GIB="${B1_DISK_GIB:-12}"
 VLLM_PY="$ASSETS/venvs/vllm/bin/python"
 
 timing_runs() {
@@ -555,6 +579,134 @@ show_held() {
   done
 }
 
+# Section 11.17: the graph's static activation ranges (Q4). Each drafter's own ranges are calibrated on training
+# rollouts; every drafter is counted with the file's ranges and with its own (inputs and outputs of its quantised
+# matrices in 8 bits, the token table's input as qd8), and rules V1 and V2 are read. The file's ranges come from
+# e1_p3.sh ranges.
+count_static() {
+  check_python
+  check_gpu_free
+  local tag
+  for tag in a1-held a2-held litert-drafter litert-sym; do
+    [[ -f "$P3/$tag/extracted.json" ]] || die "$P3/$tag is not written: bash scripts/ncp/e1_p3.sh held"
+  done
+  local file="$P3/route/ranges/ranges.json"
+  [[ -f "$file" ]] || die "the file's activation ranges are not read: bash scripts/ncp/e1_p3.sh ranges"
+  [[ -f "$MEASURE/l4-fp32/summary.json" && -f "$ROLLOUTS/.done" ]] \
+    || die "the float32 table or the training rollouts are missing: bash scripts/ncp/e1_step1.sh show-a2"
+  local device=()
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  # shellcheck disable=SC2086
+  step "$OUT/static" hard "$PY" -m chat_vpa.e1_static calibrate --model "$IT_MODEL" --ranges "$file" \
+    --rollouts "$ROLLOUTS" --limit "$CALIBRATION" --drafter "a1-held=$P3/a1-held" --drafter "a2-held=$P3/a2-held" \
+    --drafter "litert=$P3/litert-drafter" --out "$OUT/static" "${device[@]}" $EXTRA_STATIC
+  # shellcheck disable=SC2086
+  step "$OUT/count/static" hard "$PY" -m chat_vpa.e1_count --model "$IT_MODEL" --table "$MEASURE/l4-fp32" \
+    --prompts "$PROMPTS" --lengths 2 4 \
+    --drafter "litert=$P3/litert-drafter" --drafter "litert-sym=$P3/litert-sym" \
+    --drafter "a1-held=$P3/a1-held" --drafter "a2-held=$P3/a2-held" \
+    --static "litert=file:$file" --static "litert-sym=file:$file" \
+    --static "a1-held=file:$file" --static "a1-held=own:$OUT/static/a1-held/ranges.json" \
+    --static "a2-held=file:$file" --static "a2-held=own:$OUT/static/a2-held/ranges.json" \
+    --pairs litert+file:litert litert-sym+file:litert litert-sym:litert a1-held+file:a1-held \
+            a1-held+own:a1-held a2-held+file:a2-held a2-held+own:a2-held \
+    --out "$OUT/count/static" "${device[@]}" $EXTRA_COUNT
+  "$PY" -m chat_vpa.e1_static read --count "$OUT/count/static" --out "$OUT/count/static" > /dev/null \
+    || die "rules V1 and V2 could not be read ($OUT/count/static)"
+  log "the static count finished: bash scripts/ncp/e1_step1.sh show-static"
+}
+
+show_static() {
+  local path
+  for path in "$OUT/static/calibration.md" "$OUT/count/static/count.md" "$OUT/count/static/static-read.md"; do
+    if [[ -f "$path" ]]; then cat "$path"; echo
+    else echo "${path#"$ROOT"/}: not written"; fi
+  done
+}
+
+# B1 (Sections 11.6 and 11.17): the timing, the guard on its projected hours, the run, the count.
+b1_hours() {
+  "$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["projected_hours_for_the_run"])' "$B1/timing.json"
+}
+
+b1_runs() {
+  check_python
+  check_gpu_free
+  [[ -f "$IT_MODEL/config.json" && -f "$PROMPTS" ]] || die "the assets are missing under $ASSETS: bash scripts/ncp/e1_setup.sh"
+  [[ -f "$ROLLOUTS/.done" && -f "$HELD/.done" ]] || die "the rollouts are not written: bash scripts/ncp/e1_step1.sh show-a2"
+  [[ -f "$MEASURE/l4-fp32/summary.json" ]] || die "the float32 table is missing: bash scripts/ncp/e1_step1.sh show-a2"
+  local free extra=() hours device=()
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  mkdir -p "$OUT"
+  free="$(df -Pk "$OUT" | awk 'NR == 2 {printf "%d", $4 / 1048576}')"
+  if [[ ! -f "$B1/.done" ]] && (( free < B1_DISK_GIB )); then
+    die "B1's checkpoints need about $B1_DISK_GIB GiB of disk; $free GiB are free under $OUT"
+  fi
+  if [[ -n "$EXTRA_B1" ]]; then read -r -a extra <<< "$EXTRA_B1"; extra=(--set "${extra[@]}"); fi
+  if [[ ! -f "$B1/timing.json" ]]; then
+    log "start: $B1_TIMING steps of B1's trainer (its timing)"
+    "$PY" -m chat_vpa.e1_b1 train --model "$IT_MODEL" --rollouts "$ROLLOUTS" --held-out "$HELD" --run "$B1" \
+      --stop-at "$B1_TIMING" "${device[@]}" "${extra[@]}" || die "failed: B1's timing run"
+    [[ -f "$B1/timing.json" ]] || die "B1's timing run wrote no timing.json (B1_TIMING below the trainer's timing_steps?)"
+  fi
+  hours="$(b1_hours)" || die "B1's projected hours could not be read ($B1/timing.json)"
+  if [[ ! -f "$B1/.done" ]] && awk -v h="$hours" -v m="$B1_MAX_HOURS" 'BEGIN { exit !(h > m) }'; then
+    log "STOPPED before B1's run: its timing projects $hours h for the run (measured rate), above B1_MAX_HOURS ="
+    log "$B1_MAX_HOURS h. To go on: B1_MAX_HOURS=<hours> bash scripts/ncp/e1_step1.sh b1 (it resumes at step $B1_TIMING)"
+    return 1
+  fi
+  log "B1's timing projects $hours h for the run (at most B1_MAX_HOURS = $B1_MAX_HOURS): the run goes on"
+  step "$B1" hard "$PY" -m chat_vpa.e1_b1 train --model "$IT_MODEL" --rollouts "$ROLLOUTS" --held-out "$HELD" \
+    --run "$B1" "${device[@]}"
+  # shellcheck disable=SC2086
+  step "$OUT/count/b1" hard "$PY" -m chat_vpa.e1_b1 count --model "$IT_MODEL" --run "$B1" \
+    --table "$MEASURE/l4-fp32" --prompts "$PROMPTS" --limit "$MEASURE_PROMPTS" --out "$OUT/count/b1" \
+    "${device[@]}" $EXTRA_COUNT
+  log "B1 finished: bash scripts/ncp/e1_step1.sh show-b1"
+}
+
+show_b1() {
+  "$PY" - "$OUT" "$B1_MAX_HOURS" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+out, limit = Path(sys.argv[1]), float(sys.argv[2])
+run = out / "b1"
+print("== E1 Step 1, B1 (docs/e1.md, Sections 11.6 and 11.17)")
+if not (run / "config.json").exists():
+    print("B1: not started (bash scripts/ncp/e1_step1.sh b1)")
+    sys.exit(0)
+config = json.loads((run / "config.json").read_text())
+data = config["data"]
+print(f"data: {config['train_examples']:,} training examples ({data['stopped']:,} stopped, {data['budget']:,} at the "
+      f"budget, {data['dropped_empty']} without a whole block), {config['validation_examples']} held out; "
+      f"{config['trainable_parameters'] / 1e6:.1f}M trainable parameters; longest prompt {config['max_prompt_tokens']}")
+if (run / "memory.json").exists():
+    memory = json.loads((run / "memory.json").read_text())
+    print(f"memory check: micro-batch {memory['micro_batch']} x {memory['grad_accum']}, activation checkpointing "
+          f"{memory['grad_checkpoint']}, worst case peaks at {memory['peak_gib']} GiB")
+if (run / "timing.json").exists():
+    t = json.loads((run / "timing.json").read_text())
+    verdict = "goes on" if t["projected_hours_for_the_run"] <= limit else f"STOPS (B1_MAX_HOURS = {limit:g})"
+    print(f"timing (measured): {t['steps_per_s']} steps/s over {t['steps']} steps, peak {t['peak_gib']} GiB; projected "
+          f"{t['projected_hours_for_the_run']:.1f} h for the run without its evaluations: the run {verdict}")
+rows = [json.loads(line) for line in open(run / "metrics.jsonl", encoding="utf-8")] if (run / "metrics.jsonl").exists() else []
+train = [r for r in rows if "train/loss" in r]
+if train:
+    r = train[-1]
+    print(f"step {r['step']} of {config['steps']}: loss {r['train/loss']:.3f}, accuracy {r['train/accuracy']:.3f}, "
+          f"{r['train/steps_per_s']:.3f} steps/s, {r['train/eta_h']:.1f} h left (predicted)"
+          + (", done" if (run / ".done").exists() else ""))
+for r in rows:
+    if "eval/val_rollouts_loss_K1" in r:
+        print(f"  held-out at step {r['step']}: L_DFM {r['eval/val_rollouts_loss_K1']:.3f}, accuracy "
+              f"{r['eval/val_rollouts_accuracy_K1']:.3f}")
+count = out / "count" / "b1" / "count.md"
+print()
+print(count.read_text() if count.exists() else "count: not run")
+PYEOF
+}
+
 # A3-0 in the other PyTorch tables (the author's decision of 30 November 2026; Section 11.16): bfloat16 on the L4
 # with each drafter at its best G of its float32 table (S9's rule), and float32 on the CPU with A1 and A2 at their
 # best G of A2's CPU table and A3-0 at G = 2, 4, 6, 8.
@@ -788,5 +940,11 @@ case "$ACTION" in
   show-held)        show_held ;;
   a3-tables)        start_tmux "$SESSION" "$OUT/a3-tables.log" "bash scripts/ncp/e1_step1.sh run-a3-tables" ;;
   run-a3-tables)    a3_tables_runs; show_a3 ;;
-  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert|count-held|show-held|a3-tables]" ;;
+  count-static)     start_tmux "$SESSION" "$OUT/count-static.log" "bash scripts/ncp/e1_step1.sh run-count-static" ;;
+  run-count-static) count_static; show_static ;;
+  show-static)      show_static ;;
+  b1)               start_tmux "$SESSION" "$OUT/b1.log" "bash scripts/ncp/e1_step1.sh run-b1" ;;
+  run-b1)           b1_status=0; b1_runs || b1_status=$?; show_b1; exit "$b1_status" ;;
+  show-b1)          show_b1 ;;
+  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert|count-held|show-held|a3-tables|count-static|show-static|b1|show-b1]" ;;
 esac

@@ -1008,3 +1008,197 @@ def test_how_a_graph_applies_each_quantised_matrix():
                {"buffer": 5, "position": 96, "bytes": 8, "type": "FLOAT32", "shape": [2], "short": "b"}]
     assert rt._placed(weights) == [(3, 64, 16, "INT4", (8, 4)), (5, 96, 8, "FLOAT32", (2,))]
     assert rt._placed(weights) != rt._placed([{**weights[0], "position": 72}, weights[1]])
+
+
+# ---------------------------------------------------------------------------------------------
+# Section 11.17: the activations as the graph quantises them
+# ---------------------------------------------------------------------------------------------
+
+def _tflite_drafter():
+    """A TFLite drafter written with the schema's object API (LiteRT-LM's builder): the graph's input in float,
+    QUANTIZE to 8 bits, the input projection (8-bit per channel) to an 8-bit output, a RESHAPE that keeps it, a
+    DEQUANTIZE; QUANTIZE again, the output projection to an 8-bit output, DEQUANTIZE; and the token table (4-bit)
+    on the float state, the engine's one dynamic input. Returns its bytes and the buffers of its three matrices."""
+    t = pytest.importorskip("litert_lm_builder.tflite_schema_py_generated")
+    flatbuffers = pytest.importorskip("flatbuffers")
+
+    def quant(scale, zero):
+        q = t.QuantizationParametersT()
+        q.scale, q.zeroPoint, q.quantizedDimension = [float(x) for x in np.atleast_1d(scale)], \
+            [int(x) for x in np.atleast_1d(zero)], 0
+        return q
+
+    model = t.ModelT()
+    model.version, model.operatorCodes, model.buffers = 3, [], [t.BufferT()]
+    codes = {}
+    for name in ("QUANTIZE", "FULLY_CONNECTED", "RESHAPE", "DEQUANTIZE"):
+        code = t.OperatorCodeT()
+        code.builtinCode = getattr(t.BuiltinOperator, name)
+        code.deprecatedBuiltinCode, code.version = min(code.builtinCode, 127), 1
+        codes[name] = len(model.operatorCodes)
+        model.operatorCodes.append(code)
+    sub = t.SubGraphT()
+    sub.tensors, sub.operators = [], []
+
+    def buffer(raw):
+        b = t.BufferT()
+        b.data = list(np.frombuffer(raw, dtype=np.uint8))
+        model.buffers.append(b)
+        return len(model.buffers) - 1
+
+    def tensor(name, shape, kind, q=None, buf=0):
+        x = t.TensorT()
+        x.name, x.shape, x.type, x.buffer, x.quantization = name, list(shape), kind, buf, q
+        sub.tensors.append(x)
+        return len(sub.tensors) - 1
+
+    def op(kind, inputs, outputs):
+        x = t.OperatorT()
+        x.opcodeIndex, x.inputs, x.outputs = codes[kind], inputs, outputs
+        sub.operators.append(x)
+
+    rng = np.random.default_rng(0)
+    i8, f32, i32, i4 = t.TensorType.INT8, t.TensorType.FLOAT32, t.TensorType.INT32, t.TensorType.INT4
+    table = rng.integers(-8, 8, size=(8, 4)).astype(np.int8)
+    packed = ((table[:, 0::2] & 0x0F) | ((table[:, 1::2] & 0x0F) << 4)).astype(np.uint8).tobytes()
+    a = tensor("mtp_drafter_activations:0", [1, 1, 6], f32)
+    xq = tensor("activations_quantised", [1, 1, 6], i8, quant(0.05, -3))
+    wp = tensor("mtp_pre_proj/btm,md->btd/dot_general", [4, 6], i8, quant(rng.uniform(0.01, 0.02, 4), np.zeros(4)),
+                buffer(rng.integers(-127, 128, size=(4, 6)).astype(np.int8).tobytes()))
+    y = tensor("pre_out", [1, 1, 4], i8, quant(0.1, 2))
+    shape = tensor("shape", [2], i32, None, buffer(np.array([1, 4], dtype=np.int32).tobytes()))
+    yr = tensor("pre_out_reshaped", [1, 4], i8, quant(0.1, 2))
+    yf = tensor("pre_out_float", [1, 4], f32)
+    zq = tensor("post_in", [1, 4], i8, quant(0.07, 0))
+    wq = tensor("mtp_post_proj/btd,dm->btm/dot_general", [3, 4], i8, quant(rng.uniform(0.01, 0.02, 3), np.zeros(3)),
+                buffer(rng.integers(-127, 128, size=(3, 4)).astype(np.int8).tobytes()))
+    o = tensor("post_out", [1, 3], i8, quant(0.2, 5))
+    of = tensor("projected_state", [1, 3], f32)
+    tb = tensor("decode_softmax/decode/composite", [8, 4], i4, quant(rng.uniform(0.01, 0.02, 8), np.zeros(8)),
+                buffer(packed))
+    logits = tensor("logits", [1, 8], f32)
+    op("QUANTIZE", [a], [xq])
+    op("FULLY_CONNECTED", [xq, wp, -1], [y])
+    op("RESHAPE", [y, shape], [yr])
+    op("DEQUANTIZE", [yr], [yf])
+    op("QUANTIZE", [yf], [zq])
+    op("FULLY_CONNECTED", [zq, wq, -1], [o])
+    op("DEQUANTIZE", [o], [of])
+    op("FULLY_CONNECTED", [yf, tb, -1], [logits])
+    sub.inputs, sub.outputs, sub.name = [a], [of, logits], "main"
+    model.subgraphs = [sub]
+    signature = t.SignatureDefT()
+    signature.signatureKey, signature.subgraphIndex = "mtp_drafter", 0
+    signature.inputs, signature.outputs = [], []
+    model.signatureDefs = [signature]
+    builder = flatbuffers.Builder(4096)
+    builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+    data = bytes(builder.Output())
+    buffers = {name: sub.tensors[i].buffer for name, i in (("pre", wp), ("post", wq), ("table", tb))}
+    return data, t.Model.GetRootAs(data, 0), buffers
+
+
+def test_how_a_graph_quantises_its_activations_and_writing_new_ranges():
+    data, model, buffers = _tflite_drafter()
+    view = memoryview(data)
+    graph = rt.read_graph(view, model, 0)
+    sources = {buffers["pre"]: "pre_projection.weight", buffers["post"]: "post_projection.weight",
+               buffers["table"]: "model.embed_tokens.weight"}
+    points = {p["module"]: p for p in rt.quantisation_points(graph, sources)}
+    assert set(points) == {"pre_projection", "post_projection", "lm_head"}
+    pre, post, table = points["pre_projection"], points["post_projection"], points["lm_head"]
+    # By hand: the input projection reads the QUANTIZE's 8-bit output and writes an 8-bit tensor that a RESHAPE
+    # passes on to a DEQUANTIZE; the output projection likewise without the RESHAPE; the table reads a float.
+    assert (pre["input"]["chain"], pre["input"]["ends"], pre["input"]["static"]) == ([1], ["QUANTIZE"], True)
+    assert (pre["output"]["chain"], pre["output"]["ends"], pre["output"]["consistent"]) == ([3, 5], ["DEQUANTIZE"], True)
+    assert pre["input"]["zero_point"] == [-3] and pre["input"]["scale"] == [pytest.approx(0.05)]
+    assert post["input"]["chain"] == [7] and post["output"]["chain"] == [9] and post["output"]["zero_point"] == [5]
+    assert table["input"]["type"] == "FLOAT32" and not table["input"]["static"]
+    assert table["output"]["ends"] == ["graph output"]
+    modules, problems = rt._module_sides(list(points.values()))
+    assert problems == [] and modules["lm_head"] == {"input": {"dynamic": True}, "output": None}
+    assert modules["pre_projection"]["input"]["low"] == pytest.approx(0.05 * (-128 + 3))
+    assert modules["pre_projection"]["input"]["high"] == pytest.approx(0.05 * (127 + 3))
+    assert modules["post_projection"]["output"]["tensors"] == [9]
+    # Where the quantisation is stored: read back as float32 and int64 at those places.
+    positions = rt.activation_positions(view, model)
+    assert set(positions) == {(0, 1), (0, 3), (0, 5), (0, 7), (0, 9)}
+    for (_, t), where in positions.items():
+        q = graph["tensors"][t]["quantisation"]
+        assert np.frombuffer(data, "<f4", 1, where["scale_position"]).tolist() == [pytest.approx(q["scale"][0])]
+        assert np.frombuffer(data, "<i8", 1, where["zero_point_position"]).tolist() == q["zero_point"]
+    # New ranges for the input projection's two sides: every tensor of each chain gets them, nothing else moves.
+    mapping = {"mapping": [{"buffer": b, "sources": [{"source": x, "kind": "matrix"}]} for b, x in sources.items()]}
+    given = {"modules": {"pre_projection": {"input": {"scale": 0.08, "zero_point": -10},
+                                            "output": {"scale": 0.3, "zero_point": 0}}}}
+    writes, rows = rt._range_writes(view, model, mapping, given)
+    assert [(r["module"], r["side"], r["tensors"]) for r in rows] == [("pre_projection", "input", 1),
+                                                                      ("pre_projection", "output", 2)]
+    assert rows[1]["new"] == [pytest.approx(0.3 * -128), pytest.approx(0.3 * 127)]
+    copy = bytearray(data)
+    for position, raw in writes:
+        copy[position:position + len(raw)] = raw
+    written = {p for position, raw in writes for p in range(position, position + len(raw))}
+    assert all(copy[i] == data[i] for i in range(len(data)) if i not in written)
+    t = pytest.importorskip("litert_lm_builder.tflite_schema_py_generated")
+    again = rt.read_graph(memoryview(bytes(copy)), t.Model.GetRootAs(bytes(copy), 0), 0)["tensors"]
+    assert again[1]["quantisation"]["zero_point"] == [-10] and again[1]["quantisation"]["scale"] == [pytest.approx(0.08)]
+    for i in (3, 5):
+        assert again[i]["quantisation"]["zero_point"] == [0] and again[i]["quantisation"]["scale"] == [pytest.approx(0.3)]
+    assert again[7]["quantisation"] == graph["tensors"][7]["quantisation"]
+    # The file's own ranges written back: byte for byte the file (the null test of this write).
+    own = {"modules": modules}
+    copy = bytearray(data)
+    for position, raw in rt._range_writes(view, model, mapping, own)[0]:
+        copy[position:position + len(raw)] = raw
+    assert bytes(copy) == data
+    # What it refuses.
+    for wrong, why in (({"modules": {"model.norm": {"input": {"scale": 1.0, "zero_point": 0}}}}, "does not apply"),
+                       ({"modules": {"lm_head": {"input": {"scale": 1.0, "zero_point": 0}}}}, "static 8-bit"),
+                       ({"modules": {"pre_projection": {"input": {"scale": 1.0, "zero_point": 200}}}}, "not an 8-bit"),
+                       ({"modules": {"pre_projection": {"input": {"scale": -1.0, "zero_point": 0}}}}, "not an 8-bit")):
+        with pytest.raises(ValueError, match=why):
+            rt._range_writes(view, model, mapping, wrong)
+
+
+def test_tflites_rule_for_an_activations_range_by_hand():
+    # [-1, 3]: 255 steps over 4 (a float32 scale); 0 falls 63.75 steps above -128, so the zero point is -64.
+    scale, zero = rt.calibrated(-1.0, 3.0)
+    assert scale == pytest.approx(4 / 255, rel=1e-6) and zero == -64
+    # By hand: from -128 - (-64) = -64 steps to 127 - (-64) = 191 steps, [-1.004, 2.996]: [-1, 3] to a step.
+    assert rt.representable(scale, zero) == (pytest.approx(-64 * 4 / 255), pytest.approx(191 * 4 / 255))
+    # A range that does not hold 0 is widened to hold it; one that is a point is the unit scale.
+    assert rt.calibrated(2.0, 6.0) == (pytest.approx(6 / 255, rel=1e-6), -128)
+    assert rt.calibrated(-6.0, -2.0) == (pytest.approx(6 / 255, rel=1e-6), 127)
+    assert rt.calibrated(0.0, 0.0) == (1.0, 0)
+    for low, high in ((-0.3, 7.1), (-5.0, 0.2), (-2.5, 2.5)):
+        scale, zero = rt.calibrated(low, high)
+        lo, hi = rt.representable(scale, zero)
+        assert lo <= low + scale and hi >= high - scale and -128 <= zero <= 127
+    assert rt.module_of("model.layers.2.mlp.down_proj.weight") == "model.layers.2.mlp.down_proj"
+    assert rt.module_of("lm_head.weight") == rt.module_of("model.embed_tokens.weight") == "lm_head"
+    with pytest.raises(ValueError, match="not a matrix"):
+        rt.module_of("model.layers.0.layer_scalar")
+
+
+def test_the_calibrated_copies_rules_by_hand(tmp_path):
+    """E3 for every pair whose runs exist, and V3 on the calibrated copies (Section 11.17)."""
+    runs = {"google": _engine_dir(tmp_path / "google", [9.0, 10.0, 11.0]),
+            "control": _engine_dir(tmp_path / "control", [20.0, 20.0, 20.0]),
+            "a1": _engine_dir(tmp_path / "a1", [20.0, 20.0, 20.0]),
+            "a1-cal": _engine_dir(tmp_path / "a1-cal", [12.0, 12.0, 12.0]),
+            "a2-cal": _engine_dir(tmp_path / "a2-cal", [19.0, 20.0, 21.0])}
+    r = rt.read_engine(runs, resamples=400)
+    e3 = {(x["numerator"], x["denominator"]): x for x in r["ratios"] if x["rule"] == "E3"}
+    assert set(e3) == {("a2-cal", "a1-cal")}                       # a2 has no run: its pair is not read
+    assert e3["a2-cal", "a1-cal"]["ratio"]["point"] == pytest.approx(12 / 20)
+    assert e3["a2-cal", "a1-cal"]["reading"] == "a2-cal's copy costs against a1-cal's clearly"
+    assert set(r["v3"]) == {"a1-cal", "a2-cal"}
+    assert r["v3"]["a1-cal"]["tokens_per_round"]["point"] == pytest.approx(20 / 12)
+    assert r["v3"]["a1-cal"]["reading"] == "above 1.10: a1-cal drafts in the engine"
+    assert r["v3"]["a2-cal"]["reading"].startswith("not resolved")      # 1.0 inside its interval, by hand: 60/60
+    text = rt.render_engine(r)
+    assert "- V3: tokens per round of a1-cal = 1.67 [1.67, 1.67]: above 1.10: a1-cal drafts in the engine." in text
+    runs["a2-cal"] = _engine_dir(tmp_path / "a2-cal-again", [20.0, 20.0, 20.0])
+    assert rt.read_engine(runs, resamples=200)["v3"]["a2-cal"]["reading"] == \
+        "at or below 1: a2-cal drafts nothing that the engine accepts"
