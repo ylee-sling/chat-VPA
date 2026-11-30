@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 
+import numpy as np
 import pytest
 import torch
 
@@ -315,3 +316,178 @@ def test_the_oracle_gate_by_hand():
     assert "no predictor can make A3 faster than A1" in m["bar_reading"]
     with pytest.raises(ValueError, match="no comparison"):
         ec.gate(counts, comparisons, "a3-oracle", "a3-0", 4)
+
+
+# ---------------------------------------------------------------------------------------------
+# Section 11.16: the engine's 8-bit inputs
+# ---------------------------------------------------------------------------------------------
+
+def _xnnpack_qd8(vector):
+    """XNNPACK's dynamic quantisation of one float vector, transcribed statement by statement from
+    ``xnn_qd8_asymmetric_quantization_params`` (src/xnnpack/quantization.h) and the scalar f32-to-qs8 conversion, in
+    float32: the integers, the zero point and the scale (integers per unit)."""
+    f = np.float32
+    low, high = min(f(0.0), f(min(vector))), max(f(0.0), f(max(vector)))
+    scale = f(1.0) if low == high else f(f(255.0) / f(high - low))
+    descaled_low, descaled_high = f(low * scale), f(high * scale)
+    from_low_error, from_high_error = f(f(-128.0) + descaled_low), f(f(127.0) + descaled_high)
+    zero = f(f(-128.0) - descaled_low) if f(from_low_error + from_high_error) > 0 else f(f(127.0) - descaled_high)
+    zero = int(np.rint(min(max(zero, f(-128.0)), f(127.0))))            # lrintf: ties to even
+    integers = []
+    for value in vector:
+        y = f(f(value) * scale)
+        y = min(max(y, f(-128 - zero)), f(127 - zero))
+        integers.append(int(np.rint(y)) + zero)
+    return integers, zero, scale
+
+
+def test_the_engines_eight_bit_input_is_xnnpacks():
+    generator = torch.Generator().manual_seed(21)
+    vectors = [torch.randn(64, generator=generator) * 3.0,
+               torch.rand(64, generator=generator) + 0.5,                  # all positive: the range starts at 0
+               -torch.rand(64, generator=generator) - 0.5,                 # all negative: the range ends at 0
+               torch.zeros(8), torch.full((8,), 2.5),
+               torch.cat([torch.randn(63, generator=generator), torch.tensor([400.0])]),   # one large value
+               torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, 127.0, -128.0, 0.0])]              # ties
+    for vector in vectors:
+        integers, zero, scale = _xnnpack_qd8(vector.tolist())
+        assert -128 <= zero <= 127 and min(integers) >= -128 and max(integers) <= 127
+        held = ec.qd8(vector)
+        by_hand = torch.tensor([(q - zero) / float(scale) for q in integers])
+        assert torch.allclose(held, by_hand, rtol=1e-6, atol=1e-9)
+        # The integers themselves, recovered from the floats.
+        assert torch.round(held.double() * float(scale) + zero).tolist() == integers
+    # One range per vector of the last dimension, whatever the dimensions before it; the dtype is kept.
+    stacked = torch.stack([vectors[0], vectors[1] * 100.0]).view(2, 1, 64).double()
+    held = ec.qd8(stacked)
+    assert held.dtype == torch.float64 and held.shape == stacked.shape
+    for row in range(2):
+        integers, zero, scale = _xnnpack_qd8(stacked[row, 0].float().tolist())
+        assert torch.round(held[row, 0] * float(scale) + zero).tolist() == integers
+    # By hand: [0, 1, 2, 255] has scale 1 and zero point -128, so it is kept as it is; with one large value the
+    # others fall on a grid of that value over 255.
+    assert ec.qd8(torch.tensor([0.0, 1.0, 2.0, 255.0])).tolist() == [0.0, 1.0, 2.0, 255.0]
+    coarse = ec.qd8(torch.tensor([0.4, 0.6, 1.1, 510.0]))
+    assert coarse.tolist() == [0.0, 0.0, 2.0, 510.0]
+
+
+def test_the_engines_inputs_reach_every_quantised_matrix_and_nothing_else(tiny):  # noqa: F811
+    drafter = transformers.Gemma4AssistantForCausalLM.from_pretrained(tiny / "a1", dtype=torch.float32).eval()
+    target = transformers.Gemma4ForConditionalGeneration.from_pretrained(tiny / "model", dtype=torch.float32).eval()
+    modules = ec._engine_modules(drafter)
+    assert {g: len(m) for g, m in modules.items()} == {"pre": 1, "q": 4, "o": 4, "mlp": 8, "down": 4, "out": 1}
+    # Every nn.Linear of the drafter but the centroid layer (which the LiteRT graph does not have) is in a group or
+    # reads the final norm's output; the token table is applied to that output too.
+    linear = {m for m in drafter.modules() if isinstance(m, torch.nn.Linear)}
+    grouped = {m for g, ms in modules.items() if g != "out" for m in ms}
+    assert linear - grouped == {drafter.post_projection, drafter.masked_embedding.centroids, drafter.lm_head}
+    ids = [2] + torch.randint(6, 200, (14,), generator=torch.Generator().manual_seed(4)).tolist()
+    q = 9
+    with torch.no_grad():
+        out = target(input_ids=torch.tensor([ids[:q]]), output_hidden_states=True, return_shared_kv_states=True,
+                     use_cache=False)
+    kv = {name: (v[0][:, :, :q + 1], v[1][:, :, :q + 1]) for name, v in out.shared_kv_states.items()}
+    inputs = torch.cat([target.get_input_embeddings()(torch.tensor([[ids[q]]])), out.hidden_states[-1][:, -1:]],
+                       -1).detach()
+
+    def record(into):
+        """Hooks that record what each grouped module is handed (and, for ``out``, what the final norm returns and
+        what the output projection reads): registered before the context they see the float values, registered
+        inside it they see what the module really gets."""
+        hooks = [m.register_forward_pre_hook(lambda _m, args, key=(g, i): into.__setitem__(key, args[0].clone()))
+                 for g, ms in modules.items() if g != "out" for i, m in enumerate(ms)]
+        hooks.append(drafter.model.norm.register_forward_hook(
+            lambda _m, _args, output: into.__setitem__(("norm", 0), output.clone())))
+        hooks.append(drafter.post_projection.register_forward_pre_hook(
+            lambda _m, args: into.__setitem__(("out", 0), args[0].clone())))
+        return hooks
+
+    def call():
+        with torch.no_grad():
+            return drafter(inputs_embeds=inputs, attention_mask=torch.ones(1, q + 1, dtype=torch.long),
+                           position_ids=torch.tensor([[q]]), shared_kv_states=kv, use_cache=False)
+
+    plain = call()
+    for groups in (ec.ENGINE_GROUPS, ("down",), ("pre", "out")):
+        before, after = {}, {}
+        first = record(before)
+        with ec.engine_activations(drafter, groups) as totals:
+            second = record(after)
+            held = call()
+        for hook in first + second:
+            hook.remove()
+        for (group, index), value in after.items():
+            if group == "norm":
+                continue
+            raw = before[("norm", 0)] if group == "out" else before[(group, index)]
+            # A module of a named group gets the 8-bit version of what it was handed; any other gets it untouched.
+            assert torch.equal(value, ec.qd8(raw) if group in groups else raw), (groups, group, index)
+            assert torch.equal(value, raw) != (group in groups)
+        assert set(totals) == set(groups)
+        for group, t in totals.items():
+            assert t["n"] == {"pre": 1, "q": 4, "o": 4, "mlp": 4, "down": 4, "out": 1}[group]
+            assert 0 < t["error"] / t["n"] < 0.2 and t["crest"] / t["n"] >= 1.0
+        if "pre" in groups:
+            # The first module's input by hand: the 8-bit version of the drafter's raw input, whose mean relative
+            # error and crest factor are the totals of its group.
+            eight = ec.qd8(inputs)
+            assert torch.equal(after[("pre", 0)], eight)
+            assert totals["pre"]["error"] == pytest.approx(float((eight - inputs).norm() / inputs.norm()), rel=1e-5)
+            assert totals["pre"]["crest"] == pytest.approx(
+                float(inputs.abs().max() / inputs.pow(2).mean().sqrt()), rel=1e-5)
+        assert not torch.equal(held.logits, plain.logits)
+    again = call()                                            # the hooks are gone with the context
+    assert torch.equal(again.logits, plain.logits)
+    with pytest.raises(ValueError, match="no group called head"):
+        with ec.engine_activations(drafter, ("head",)):
+            pass
+
+
+def test_a_count_with_the_engines_inputs_and_named_pairs(tiny, built, tmp_path):  # noqa: F811
+    from chat_vpa.e1_common import load_target
+    from chat_vpa.e1_train import choice_hits, cluster_map, prepare, tokens_per_cycle
+
+    out = tmp_path / "count"
+    arguments = ["--model", str(tiny / "model"), "--table", str(built), "--prompts", str(tiny / "prompts.jsonl"),
+                 "--drafter", f"a1={tiny / 'a1'}", "--drafter", f"a2={tiny / 'a2'}", "--batch-size", "2",
+                 "--device", "cpu", "--out", str(out)]
+    assert ec.main([*arguments, "--engine", "a1", "--engine", "a2:down,out",
+                    "--pairs", "a1+qd8:a1", "a2+qd8:down,out:a2", "a2:a1"]) == 0
+    result = json.loads((out / "count.json").read_text())
+    assert list(result["drafters"]) == ["a1", "a1+qd8", "a2", "a2+qd8:down,out"]
+    eight, part = result["drafters"]["a1+qd8"], result["drafters"]["a2+qd8:down,out"]
+    assert eight["engine"]["groups"] == list(ec.ENGINE_GROUPS) and part["engine"]["groups"] == ["down", "out"]
+    assert set(part["engine"]["inputs"]) == {"down", "out"}
+    assert not eight["clustered_is_its_own"] and result["drafters"]["a1"]["clustered_is_its_own"]
+    for x in eight["engine"]["inputs"].values():
+        assert x["vectors"] > 0 and 0 < x["relative_error"] < 0.2 and x["crest"] >= 1.0
+    # The count is choice_hits inside the context: the same walk, with the drafter's inputs in 8 bits.
+    target, tokenizer = load_target(tiny / "model", "fp32", torch.device("cpu"))
+    records, _ = ec.continuations(built, tiny / "prompts.jsonl", tokenizer)
+    examples, _ = prepare(records)
+    drafter = transformers.Gemma4AssistantForCausalLM.from_pretrained(tiny / "a1", dtype=torch.float32).eval()
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    with torch.no_grad(), ec.engine_activations(drafter) as totals:
+        _, whole, _ = choice_hits(target, drafter, None, 8, examples, 2, pad, torch.device("cpu"), 1_024,
+                                  cluster_map(drafter))
+    assert eight["whole_vocabulary"]["per_prompt"]["4"] == [list(tokens_per_cycle(h, 4)) for h in whole]
+    assert eight["engine"]["inputs"]["mlp"]["vectors"] == totals["mlp"]["n"]
+    # Only the pairs named are compared; the clustered table leaves out the drafters counted with 8-bit inputs.
+    whole_pairs = {(x["later"], x["earlier"]) for x in result["comparisons_whole_vocabulary"]}
+    assert whole_pairs == {("a1+qd8", "a1"), ("a2+qd8:down,out", "a2"), ("a2", "a1")}
+    assert {(x["later"], x["earlier"]) for x in result["comparisons"]} == {("a2", "a1")}
+    # The share of accepted drafts kept, by hand from the per-prompt counts.
+    row = next(x for x in result["comparisons_whole_vocabulary"] if x["later"] == "a1+qd8" and x["g"] == 4)
+    later = eight["whole_vocabulary"]["per_prompt"]["4"]
+    earlier = result["drafters"]["a1"]["whole_vocabulary"]["per_prompt"]["4"]
+    by_hand = ((sum(t for _, t in later) / sum(c for c, _ in later) - 1)
+               / (sum(t for _, t in earlier) / sum(c for c, _ in earlier) - 1))
+    assert row["kept"]["point"] == pytest.approx(by_hand) and row["kept"]["low"] <= by_hand <= row["kept"]["high"]
+    report = (out / "count.md").read_text()
+    assert "| a1+qd8 | sequential, 8 depths | -- | -- | -- | -- | -- (counted with 8-bit inputs" in report
+    assert "| drafter | pre | q | o | mlp | down | out |" in report
+    assert "| a2+qd8:down,out | -- | -- | -- | -- | " in report
+    for wrong, why in ((["--engine", "a9"], "which no --drafter gives"), (["--engine", "a1:head"], "the groups are"),
+                       (["--pairs", "a1"], "LATER:EARLIER")):
+        with pytest.raises(SystemExit, match=why):
+            ec.main([*arguments, *wrong])

@@ -961,3 +961,50 @@ def test_transformers_loads_a_drafter_written_over_its_template(tmp_path):
     assert np.allclose(after.logits.numpy(), before.logits.numpy(), **SAME)
     assert np.allclose(after.last_hidden_state.numpy(), before.last_hidden_state.numpy(), **SAME)
     assert int(after.logits.argmax()) == int(before.logits.argmax())
+
+
+def test_how_a_graph_applies_each_quantised_matrix():
+    """Section 11.16: where a quantised matrix meets a float input in a fully-connected or batch-matmul operator,
+    LiteRT's XNNPACK delegate quantises that input to 8 bits; a DEQUANTIZE on the way, an integer input or another
+    operator means it does not."""
+    g = _Graph()
+    x, ids, eight = g.tensor(), g.tensor(), g.tensor()
+    direct = g.const("gating_einsum1/dot_general", [8, 4], "INT4")
+    unpacked = g.const("q_einsum/dot_general", [8, 4], "INT8")
+    turned = g.const("attn_vec_einsum/dot_general", [4, 8], "INT8")
+    static = g.const("linear/dot_general", [8, 4], "INT8")
+    table = g.const("decode_softmax/decode", [16, 4], "INT4")
+    g.const("float_matrix", [8, 4], "FLOAT32")
+    order = g.const("perm", [2], "INT32")
+    g.op("FULLY_CONNECTED", x, direct)
+    g.op("FULLY_CONNECTED", x, g.op("DEQUANTIZE", unpacked))
+    g.op("BATCH_MATMUL", x, g.op("TRANSPOSE", turned, order))
+    g.op("FULLY_CONNECTED", eight, static)
+    g.op("GATHER", table, ids)
+    g.op("FULLY_CONNECTED", x, table)                              # the same table applied to a float input
+    graph = g.plain(inputs=[x, ids, eight])
+    graph["tensors"] = {t: {"name": f"t{t}", "type": "FLOAT32", "shape": []} for t in range(g.count)}
+    graph["tensors"][ids]["type"], graph["tensors"][eight]["type"] = "INT32", "INT8"
+    rows = {(r["name"], r["applied_by"]): r for r in rt.readers_of(graph)}
+    assert set(rows) == {("gating_einsum1/dot_general", "FULLY_CONNECTED"), ("q_einsum/dot_general", "FULLY_CONNECTED"),
+                         ("attn_vec_einsum/dot_general", "BATCH_MATMUL"), ("linear/dot_general", "FULLY_CONNECTED"),
+                         ("decode_softmax/decode", "GATHER"), ("decode_softmax/decode", "FULLY_CONNECTED")}
+    expected = {("gating_einsum1/dot_general", "FULLY_CONNECTED"): ([], ["FLOAT32"], True),
+                ("q_einsum/dot_general", "FULLY_CONNECTED"): (["DEQUANTIZE"], ["FLOAT32"], False),
+                ("attn_vec_einsum/dot_general", "BATCH_MATMUL"): (["TRANSPOSE"], ["FLOAT32"], True),
+                ("linear/dot_general", "FULLY_CONNECTED"): ([], ["INT8"], False),
+                ("decode_softmax/decode", "GATHER"): ([], ["INT32"], False),
+                ("decode_softmax/decode", "FULLY_CONNECTED"): ([], ["FLOAT32"], True)}
+    for key, (through, inputs, dynamic) in expected.items():
+        assert (rows[key]["through"], rows[key]["inputs"], rows[key]["dynamic"]) == (through, inputs, dynamic), key
+    text = rt.render_readers({"model": "m", "section": 11, "signatures": [0], "matrices": list(rows.values()),
+                              "inputs": [{"name": "activations", "type": "FLOAT32", "shape": [1, 1, 8],
+                                          "read_by": ["FULLY_CONNECTED"]}], "operators": {"FULLY_CONNECTED": 4}})
+    assert "6 applications of a quantised matrix; in 3 the matrix reaches" in text
+    assert "| q_einsum/dot_general | INT8 | [8, 4] | DEQUANTIZE | FULLY_CONNECTED | FLOAT32 | no |" in text
+    assert "| activations | FLOAT32 | [1, 1, 8] | FULLY_CONNECTED |" in text
+    # A copy's layout is its weights' places, sizes, types and shapes, in order.
+    weights = [{"buffer": 3, "position": 64, "bytes": 16, "type": "INT4", "shape": [8, 4], "short": "a"},
+               {"buffer": 5, "position": 96, "bytes": 8, "type": "FLOAT32", "shape": [2], "short": "b"}]
+    assert rt._placed(weights) == [(3, 64, 16, "INT4", (8, 4)), (5, 96, 8, "FLOAT32", (2,))]
+    assert rt._placed(weights) != rt._placed([{**weights[0], "position": 72}, weights[1]])

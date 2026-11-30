@@ -117,6 +117,13 @@ copies drafting nothing that verification accepts. Three tools tell the route's 
 
 ``relate`` also reports the input projection by half of its input (the columns that read the last token's
 embedding, and those that read the previous activations), against A1's.
+
+**The copies read back** (Section 11.16). The self-test found the route sound, so what the copies hold is the
+question. ``extract --original FILE`` reads a copy that ``patch`` wrote of FILE into a Transformers directory: the
+drafter as the copy holds it, with every tensor's difference from its float original. ``readers`` reports how the
+drafter's graph applies each quantised matrix: where one meets a float input in a fully-connected or batch-matmul
+operator, LiteRT's XNNPACK delegate quantises that input to 8 bits for the call (``e1_count``'s ``qd8`` is that
+quantisation in Transformers). ``extract --symmetry`` writes the read-out drafter after ``symmetric``.
 """
 
 from __future__ import annotations
@@ -152,7 +159,7 @@ from chat_vpa.e1_p3 import (
 
 __all__ = ["ROLES", "SYMMETRIES", "as_transformers", "assign_roles", "buffer_roles", "codec", "compare",
            "decode_integers", "encode_integers", "extract", "mapping_for", "patch", "quantise", "read_engine",
-           "read_graph", "relate", "replace_tensors", "role_of", "symmetric", "weights_of", "with_noise", "write_safetensors"]
+           "read_graph", "readers", "readers_of", "relate", "replace_tensors", "role_of", "symmetric", "weights_of", "with_noise", "write_safetensors"]
 
 QMAX = {"INT4": 7, "INT8": 127, "INT16": 32_767}
 RULES = ("maxabs", "mse")
@@ -321,17 +328,18 @@ def read_graph(view: memoryview, model: Any, s: int) -> dict[str, Any]:
                 row["composite"] = (options.Name() or b"").decode("utf-8", "replace")
                 row["body"] = int(options.DecompositionSubgraphIndex())
         ops.append(row)
-    constants = {}
+    constants, tensors = {}, {}
     for j in range(sub.TensorsLength()):
         tensor = sub.Tensors(j)
         info = _tensor_info(model, tensor, tfl)
+        tensors[j] = {"name": info["name"], "type": info["type"], "shape": info["shape"]}
         if not _weight_bytes(info["storage"]):
             continue
         constants[j] = {"name": info["name"], "shape": info["shape"], "type": info["type"],
                         "buffer": info["storage"]["buffer"],
                         "quantised": bool(info["quantisation"] and info["quantisation"]["scales"]),
                         "values": _small_values(view, model, tensor, info["type"])}
-    return {"index": s, "ops": ops, "constants": constants,
+    return {"index": s, "ops": ops, "constants": constants, "tensors": tensors,
             "inputs": [int(t) for t in (sub.InputsAsNumpy() if sub.InputsLength() else [])]}
 
 
@@ -1829,25 +1837,54 @@ def replace_tensors(tensors: dict[str, tuple[str, list[int], bytes]], state: dic
     return out, replaced, kept
 
 
-def as_transformers(model: Path, mapping: dict[str, Any], template: Path, out: Path) -> dict[str, Any]:
+def _placed(weights: Sequence[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """Where a section holds its weights: each one's buffer, place, size, type and shape, in order."""
+    return [(w["buffer"], w["position"], w["bytes"], w["type"], tuple(w["shape"])) for w in weights]
+
+
+def as_transformers(model: Path, mapping: dict[str, Any], template: Path, out: Path,
+                    original: Path | None = None, symmetry: Sequence[str] = (), seed: int = 0) -> dict[str, Any]:
     """The route read backwards: the file's own drafter (``extract``) as a directory that Transformers loads.
-    ``template`` is A1's directory: its files are copied, and in its one safetensors file every tensor the mapping
-    places is replaced by the file's values (float32, in the template's shape; the token table under each of its
-    tied names the template holds). Everything else is the template's and is listed: the LiteRT drafter has no
-    centroid layer and no token ordering (11.7), so the directory's clustered choice is not the LiteRT drafter's;
-    its best token over the whole vocabulary is. ``extracted.json`` in the directory says so (``e1_count`` reads
-    it)."""
+    ``template`` is a drafter's directory (A1's): its files are copied, and in its one safetensors file every
+    tensor the mapping places is replaced by the file's values (float32, in the template's shape; the token table
+    under each of its tied names the template holds). Everything else is the template's and is listed: the LiteRT
+    drafter has no centroid layer and no token ordering (11.7), so the directory's clustered choice is not the
+    LiteRT drafter's; its best token over the whole vocabulary is. ``extracted.json`` in the directory says so
+    (``e1_count`` reads it).
+
+    With ``original``, ``model`` is a copy that ``patch`` wrote of that file: the mapping must be the original's,
+    and the copy's drafter section must hold the same weights at the same places (a patch writes in place). The
+    directory is then the drafter as the copy holds it, its weights after the route's quantisation (Section
+    11.16), and the report gives every replaced tensor's relative difference from the template's own. With
+    ``symmetry`` the drafter is written after ``symmetric``'s exact symmetries: the same function in other numbers,
+    as the copy ``sym`` holds it."""
     if mapping.get("version") != MAPPING_VERSION:
         raise ValueError(f"the mapping is of version {mapping.get('version')}, not {MAPPING_VERSION}: run relate "
                          "again")
     files = sorted(Path(template).glob("*.safetensors"))
     if len(files) != 1:
         raise ValueError(f"{template} holds {len(files)} safetensors files; the template must hold one")
+    expected = None
+    if original is not None:
+        with drafter_section(original) as (first, first_view, first_model):
+            if mapping.get("section_sha256") != first["sha256"]:
+                raise ValueError("the mapping was not made for the original (its drafter section's SHA-256 differs)")
+            expected = (int(first["size"]), _placed(weights_of(first_view, first_model)))
     with drafter_section(model) as (section, view, tfl_model):
-        if mapping.get("section_sha256") != section["sha256"]:
+        found = weights_of(view, tfl_model)
+        if expected is None and mapping.get("section_sha256") != section["sha256"]:
             raise ValueError("the mapping was made for another file (its drafter section's SHA-256 differs)")
-        state = extract(view, weights_of(view, tfl_model), mapping["mapping"])
+        if expected is not None and (int(section["size"]), _placed(found)) != expected:
+            raise ValueError("the file is not a copy that patch wrote of the original: its drafter section holds "
+                             "other weights or holds them elsewhere")
+        state = extract(view, found, mapping["mapping"])
+    how: dict[str, Any] = {}
+    if symmetry:
+        state, how = symmetric(state, symmetry, seed)
     metadata, tensors = read_safetensors_raw(files[0])
+    own = _reference(template)
+    against = {name: _relative(value.reshape(-1), own[name].reshape(-1))
+               for name, value in sorted(state.items()) if name in own and own[name].size == value.size}
     tensors, replaced, kept = replace_tensors(tensors, state)
     out.mkdir(parents=True, exist_ok=True)
     for path in sorted(Path(template).iterdir()):
@@ -1857,6 +1894,8 @@ def as_transformers(model: Path, mapping: dict[str, Any], template: Path, out: P
     result = {"what": "the LiteRT file's own drafter as a Transformers directory (docs/e1.md, Section 11.15)",
               "model": str(model), "section_sha256": section["sha256"], "template": str(template),
               "out": str(out), "replaced": replaced, "kept_from_template": kept,
+              "copy_of": None if original is None else str(original), "against_template": against,
+              "symmetry": how or None,
               "head": "whole vocabulary", "layer_scalars": {k: float(v.reshape(-1)[0]) for k, v in
                                                             sorted(state.items()) if k.endswith("layer_scalar")}}
     (out / "extracted.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -1865,6 +1904,21 @@ def as_transformers(model: Path, mapping: dict[str, Any], template: Path, out: P
 
 def render_extract(result: dict[str, Any]) -> str:
     kept = result["kept_from_template"]
+    against = sorted(result.get("against_template", {}).items(), key=lambda item: -item[1])
+    if result.get("copy_of"):
+        return "\n".join([
+            "# A copy's drafter as a Transformers directory (docs/e1.md, Section 11.16)", "",
+            f"`{result['out']}` from `{result['model']}`, a copy of `{result['copy_of']}`, on the template "
+            f"`{result['template']}`: {len(result['replaced'])} tensors are the copy's (dequantised, float32), "
+            f"{len(kept)} are the template's.", "",
+            "- Its tensors against the template's own (what the route's quantisation changed; relative, largest "
+            "first): " + "; ".join(f"{name} {value:.4f}" for name, value in against[:14]) + ".",
+            f"- Of {len(against)} tensors, {sum(v > 0.05 for _, v in against)} differ by more than 0.05 and "
+            f"{sum(v > 0.25 for _, v in against)} by more than 0.25.",
+            "- Its layer scalars: " + ", ".join(f"{v:.6g}" for v in result["layer_scalars"].values()) + ".",
+            "- Kept from the template: " + ("; ".join(f"{k['name']} {k['shape']}" for k in kept) or "none")
+            + ". The LiteRT graph has no centroid layer: its best token over the whole vocabulary is what is "
+            "counted."])
     return "\n".join([
         "# The LiteRT file's own drafter as a Transformers directory (docs/e1.md, Section 11.15)", "",
         f"`{result['out']}` from `{result['model']}`, on the template `{result['template']}`: "
@@ -1872,8 +1926,98 @@ def render_extract(result: dict[str, Any]) -> str:
         "", "- Kept from the template (the LiteRT drafter does not have them): " + ("; ".join(
             f"{k['name']} {k['shape']}" for k in kept) or "none") + ".",
         "- Its layer scalars: " + ", ".join(f"{v:.6g}" for v in result["layer_scalars"].values()) + ".",
+        *(["- Written after the symmetries " + ", ".join(k for k in SYMMETRIES if k in result["symmetry"])
+           + f" (seed {result['symmetry']['seed']}): the same function in other numbers."]
+          if result.get("symmetry") else []),
         "- Its clustered choice uses the template's centroid layer and is not the LiteRT drafter's; its best token "
         "over the whole vocabulary is what the LiteRT graph drafts."])
+
+
+# ---------------------------------------------------------------------------------------------
+# How the graph applies each quantised matrix (Section 11.16)
+# ---------------------------------------------------------------------------------------------
+
+# LiteRT's XNNPACK delegate runs these operators, when a quantised filter meets a float input, with the input
+# quantised to 8 bits for the call ("dynamically quantized": tflite/delegates/xnnpack/xnnpack_delegate.cc).
+DYNAMIC_KINDS = ("FULLY_CONNECTED", "BATCH_MATMUL", "CONV_2D")
+
+
+def readers_of(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """For every quantised matrix of ``graph`` (``read_graph``): the operators that only pass it on
+    (``WEIGHT_TRANSFORMS``), the operator that applies it, and the types of that operator's other inputs.
+    ``dynamic`` is true where the matrix reaches one of ``DYNAMIC_KINDS`` still quantised (no DEQUANTIZE on the
+    way) and that operator has a float input: there the engine quantises the input to 8 bits."""
+    _, consumers = _links(graph)
+    types = {t: info["type"] for t, info in graph.get("tensors", {}).items()}
+    rows = []
+    for t, c in sorted(graph["constants"].items()):
+        if not (c["quantised"] and _names_matrix(c)):
+            continue
+        frontier, seen = [(t, ())], set()
+        while frontier:
+            tensor, through = frontier.pop(0)
+            for i in consumers.get(tensor, []):
+                if (i, tensor) in seen:
+                    continue
+                seen.add((i, tensor))
+                op = graph["ops"][i]
+                others = [x for x in _variable_inputs(graph, op) if x != tensor]
+                if op["kind"] in WEIGHT_TRANSFORMS and not others:
+                    frontier += [(x, (*through, op["kind"])) for x in op["outputs"]]
+                    continue
+                kinds = [types.get(x, "?") for x in others]
+                rows.append({"subgraph": graph["index"], "name": c["name"], "type": c["type"], "shape": c["shape"],
+                             "through": list(through), "applied_by": op["kind"], "inputs": kinds,
+                             "dynamic": ("DEQUANTIZE" not in through and op["kind"] in DYNAMIC_KINDS
+                                         and any(k in FLOATS for k in kinds))})
+    return rows
+
+
+def readers(model: Path) -> dict[str, Any]:
+    """The drafter section's quantised matrices and how each is applied (``readers_of``, every subgraph: a
+    composite's decomposition is one), and what each signature's graph takes in: every input's name, type and
+    shape and the kinds of the operators that read it."""
+    with drafter_section(model) as (section, view, tfl_model):
+        graphs = {s: read_graph(view, tfl_model, s) for s in range(tfl_model.SubgraphsLength())}
+        signatures = signature_subgraphs(tfl_model)
+    matrices = [row for s in sorted(graphs) for row in readers_of(graphs[s])]
+    inputs = []
+    for s in signatures:
+        graph = graphs[s]
+        _, consumers = _links(graph)
+        for t in graph["inputs"]:
+            info = graph["tensors"].get(t, {})
+            inputs.append({"subgraph": s, "name": info.get("name", "?"), "type": info.get("type", "?"),
+                           "shape": info.get("shape", []),
+                           "read_by": sorted({graph["ops"][i]["kind"] for i in consumers.get(t, [])})})
+    kinds: dict[str, int] = defaultdict(int)
+    for s in signatures:
+        for op in graphs[s]["ops"]:
+            kinds[op["kind"]] += 1
+    return {"what": "how the drafter's graph applies each quantised matrix (docs/e1.md, Section 11.16)",
+            "model": str(model), "section": section["index"], "signatures": signatures, "matrices": matrices,
+            "inputs": inputs, "operators": dict(sorted(kinds.items()))}
+
+
+def render_readers(result: dict[str, Any]) -> str:
+    matrices = result["matrices"]
+    dynamic = sum(m["dynamic"] for m in matrices)
+    lines = ["# How the drafter's graph applies each quantised matrix (docs/e1.md, Section 11.16)", "",
+             f"`{result['model']}`, section {result['section']}. {len(matrices)} applications of a quantised matrix; "
+             f"in {dynamic} the matrix reaches a fully-connected, batch-matmul or convolution operator still "
+             "quantised and beside a float input. LiteRT's XNNPACK delegate runs those with the input quantised to "
+             "8 bits for the call, one range per vector (*reported* by its source; the installed runtime was not "
+             "inspected).", "",
+             "| matrix | type | shape | passed on by | applied by | its other inputs | 8-bit input |", "|---|---|---|---|---|---|---|"]
+    for m in matrices:
+        lines.append(f"| {_short(m['name'])} | {m['type']} | {m['shape']} | {', '.join(m['through']) or '--'} | "
+                     f"{m['applied_by']} | {', '.join(m['inputs']) or '--'} | {'yes' if m['dynamic'] else 'no'} |")
+    lines += ["", "| the graph's input | type | shape | read by |", "|---|---|---|---|"]
+    for x in result["inputs"]:
+        lines.append(f"| {x['name']} | {x['type']} | {x['shape']} | {', '.join(x['read_by']) or '--'} |")
+    lines += ["", "Operators of the signatures' graphs: " + ", ".join(f"{k} {v}" for k, v in
+                                                                    result["operators"].items()) + "."]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2163,7 +2307,15 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--model", type=Path, required=True)
     x.add_argument("--mapping", type=Path, required=True, help="relate's mapping.json")
     x.add_argument("--template", type=Path, required=True, help="A1's directory: its config, and what the file lacks")
+    x.add_argument("--original", type=Path, default=None,
+                   help="--model is a copy that patch wrote of this file (the mapping is this file's)")
+    x.add_argument("--symmetry", nargs="+", choices=SYMMETRIES, default=[],
+                   help="write the drafter after these exact symmetries (as patch --own --symmetry does)")
+    x.add_argument("--seed", type=int, default=0)
     x.add_argument("--out", type=Path, required=True, help="the new drafter directory (its report in it)")
+    y = sub.add_parser("readers")
+    y.add_argument("--model", type=Path, required=True)
+    y.add_argument("--out", type=Path, required=True)
     e = sub.add_parser("read-engine")
     e.add_argument("--run", action="append", required=True, metavar="TAG=DIR",
                    help="a run of e1_litert.py with the modes off and on (google=..., a1=..., a2=..., control=...)")
@@ -2198,8 +2350,12 @@ def main(argv: list[str] | None = None) -> int:
             args.out = args.out.parent
         elif args.command == "extract":
             mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
-            result, name = as_transformers(args.model, mapping, args.template, args.out), "extract"
-            text = render_extract(result)
+            result = as_transformers(args.model, mapping, args.template, args.out, args.original, args.symmetry,
+                                     args.seed)
+            name, text = "extract", render_extract(result)
+        elif args.command == "readers":
+            result, name = readers(args.model), "readers"
+            text = render_readers(result)
         elif args.command == "read-engine":
             runs = dict(item.split("=", 1) for item in args.run)
             result, name = read_engine({tag: Path(path) for tag, path in runs.items()}), "engine"

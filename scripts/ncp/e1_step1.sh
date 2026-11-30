@@ -41,6 +41,18 @@
 #                                         (bash scripts/ncp/e1_p3.sh selftest writes it), counted along the float32
 #                                         table's continuations with each draft the best token over the whole
 #                                         vocabulary; minutes of the GPU (show-litert: its report)
+#   bash scripts/ncp/e1_step1.sh count-held
+#                                         Section 11.16, in tmux (session e1-count): A1 and A2 as their LiteRT copies
+#                                         hold them (bash scripts/ncp/e1_p3.sh held writes them) and every drafter
+#                                         with the inputs of its quantised matrices in 8 bits, as LiteRT's CPU
+#                                         delegate runs them, counted on the float target (rules S4, S5); then A1's
+#                                         copy with one group of inputs in 8 bits at a time (HELD_GROUPS; empty to
+#                                         skip); about half an hour of the GPU, predicted (show-held: the reports)
+#   bash scripts/ncp/e1_step1.sh a3-tables
+#                                         A3-0 in the other PyTorch tables, in tmux (session e1-a3t): bfloat16 on the
+#                                         L4 (ar, A1, A2 and A3-0 at their best G of the float32 tables) and float32
+#                                         on the CPU (A3-0 at G = 2, 4, 6, 8); about an hour each, predicted;
+#                                         show-a3 prints their readings
 #
 # A2's parts, each skipped once done, so the command can be given again after a failure:
 #   rollouts  chat_vpa/e1_rollouts.py: the training prompts 0 to 99,999 (resuming after the timing run's first
@@ -89,7 +101,7 @@
 #   EXTRA_COUNT [] (dry runs)   P3 [runs/e1-p3] (count-litert: where e1_p3.sh selftest wrote the LiteRT drafter)
 # A part that has finished is skipped. Never shuts the server down. Do not git pull while it runs.
 set -euo pipefail
-PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3"
+PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3 HELD_GROUPS"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -124,7 +136,8 @@ case "$ACTION" in
   a3-measure|run-a3-measure) SESSION="${SESSION:-e1-a3m}" ;;
   a3-oracle|run-a3-oracle)   SESSION="${SESSION:-e1-a3o}" ;;
   a3-predict|run-a3-predict) SESSION="${SESSION:-e1-a3p}" ;;
-  count-litert|run-count-litert) SESSION="${SESSION:-e1-count}" ;;
+  count-litert|run-count-litert|count-held|run-count-held) SESSION="${SESSION:-e1-count}" ;;
+  a3-tables|run-a3-tables) SESSION="${SESSION:-e1-a3t}" ;;
   *)                 SESSION="${SESSION:-e1-timing}" ;;
 esac
 IT_MODEL="$ASSETS/models/gemma-4-E2B-it"
@@ -139,6 +152,7 @@ A3O="$OUT/a3-oracle"
 A3P="$OUT/a3"
 MEASURE="$OUT/measure"
 P3="$(runs_dir "${P3:-runs/e1-p3}")"
+HELD_GROUPS="${HELD_GROUPS-pre q o mlp down out}"
 VLLM_PY="$ASSETS/venvs/vllm/bin/python"
 
 timing_runs() {
@@ -497,6 +511,93 @@ show_litert() {
   else echo "count-litert: not run"; fi
 }
 
+# Section 11.16: A1 and A2 as their copies hold them (e1_p3.sh held), and each drafter with the inputs of its
+# quantised matrices in 8 bits, counted along the float32 table's continuations; rules S4 and S5 read the report.
+count_held() {
+  check_python
+  check_gpu_free
+  local tag
+  for tag in a1-held a2-held litert-drafter litert-sym; do
+    [[ -f "$P3/$tag/extracted.json" ]] || die "$P3/$tag is not written: bash scripts/ncp/e1_p3.sh held"
+  done
+  [[ -f "$MEASURE/l4-fp32/summary.json" && -f "$A2/final/config.json" ]] \
+    || die "the float32 table or A2 is missing: bash scripts/ncp/e1_step1.sh show-a2"
+  local device=()
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  # shellcheck disable=SC2086
+  step "$OUT/count/held" hard "$PY" -m chat_vpa.e1_count --model "$IT_MODEL" --table "$MEASURE/l4-fp32" \
+    --prompts "$PROMPTS" --lengths 3 4 8 \
+    --drafter "a1=$DRAFTER" --drafter "a1-held=$P3/a1-held" --drafter "a2=$A2/final" \
+    --drafter "a2-held=$P3/a2-held" --drafter "litert=$P3/litert-drafter" --drafter "litert-sym=$P3/litert-sym" \
+    --engine a1 --engine a1-held --engine a2-held --engine litert \
+    --pairs a1-held:a1 a2-held:a2 a1+qd8:a1 a1-held+qd8:a1-held a2-held+qd8:a2-held litert+qd8:litert \
+            a1-held+qd8:a1 a2-held+qd8:a2 litert-sym:litert \
+    --out "$OUT/count/held" "${device[@]}" $EXTRA_COUNT
+  if [[ -n "$HELD_GROUPS" ]]; then
+    # Which input costs most: A1 as its copy holds it, with one group's inputs in 8 bits at a time.
+    local engines=() pairs=() group
+    for group in $HELD_GROUPS; do
+      engines+=(--engine "a1-held:$group")
+      pairs+=("a1-held+qd8:$group:a1-held")
+    done
+    # shellcheck disable=SC2086
+    step "$OUT/count/held-groups" soft "$PY" -m chat_vpa.e1_count --model "$IT_MODEL" --table "$MEASURE/l4-fp32" \
+      --prompts "$PROMPTS" --lengths 3 4 --drafter "a1-held=$P3/a1-held" "${engines[@]}" --pairs "${pairs[@]}" \
+      --out "$OUT/count/held-groups" "${device[@]}" $EXTRA_COUNT
+  fi
+}
+
+show_held() {
+  local name
+  for name in held held-groups; do
+    if [[ -f "$OUT/count/$name/count.md" ]]; then cat "$OUT/count/$name/count.md"; echo
+    else echo "count $name: not run"; fi
+  done
+}
+
+# A3-0 in the other PyTorch tables (the author's decision of 30 November 2026; Section 11.16): bfloat16 on the L4
+# with each drafter at its best G of its float32 table (S9's rule), and float32 on the CPU with A1 and A2 at their
+# best G of A2's CPU table and A3-0 at G = 2, 4, 6, 8.
+a3_tables_runs() {
+  check_python
+  check_gpu_free
+  [[ -f "$A3/final/realiser.pt" ]] || die "A3-0 has not finished: bash scripts/ncp/e1_step1.sh show-a3"
+  [[ -f "$MEASURE/l4-fp32-a30/summary.json" ]] || die "A3-0's float32 table is missing: bash scripts/ncp/e1_step1.sh a3-measure"
+  local drafters=(--drafter "a1=$DRAFTER" --drafter "a2=$A2/final" --drafter "a30=$A3/final") device=() g1 g2 g30
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  g1="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32" --drafter a1)"
+  g2="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32" --drafter a2)"
+  g30="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32-a30" --drafter a30)"
+  local bf16=(--dtype bf16)
+  if [[ "$REQUIRE_GPU" != 1 ]]; then bf16=(--dtype fp32); fi
+  log "the bfloat16 table: ar a1:$g1 a2:$g2 (both kinds of keys) a30:$g30"
+  # shellcheck disable=SC2086
+  step "$MEASURE/l4-bf16-a30" hard "$PY" -m chat_vpa.e1_decode --model "$IT_MODEL" "${drafters[@]}" \
+    --prompts "$PROMPTS" --limit "$MEASURE_PROMPTS" --max-new-tokens "$MAX_NEW" "${bf16[@]}" \
+    --arms ar "a1:$g1" "a1:$g1:clean" "a2:$g2" "a2:$g2:clean" "a30:$g30" \
+    --out "$MEASURE/l4-bf16-a30" "${device[@]}" $EXTRA_DECODE
+  "$PY" -m chat_vpa.e1_readings one-pass --table "$MEASURE/l4-bf16-a30" --drafter a30 \
+    --out "$MEASURE/l4-bf16-a30" > /dev/null
+  if memory_for_cpu_fp32; then
+    [[ -f "$MEASURE/cpu-fp32/summary.json" ]] || die "A2's CPU table is missing: bash scripts/ncp/e1_step1.sh show-a2"
+    g1="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/cpu-fp32" --drafter a1)"
+    g2="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/cpu-fp32" --drafter a2)"
+    log "the CPU table: ar a1:$g1 a2:$g2 (both kinds of keys) a30:2 a30:4 a30:6 a30:8"
+    # shellcheck disable=SC2086
+    step "$MEASURE/cpu-fp32-a30" soft "$PY" -m chat_vpa.e1_decode --model "$IT_MODEL" "${drafters[@]}" \
+      --prompts "$PROMPTS" --limit "$CPU_PROMPTS" --max-new-tokens "$CPU_MAX_NEW" --warmup 1 \
+      --arms ar "a1:$g1" "a1:$g1:clean" "a2:$g2" "a2:$g2:clean" a30:2 a30:4 a30:6 a30:8 \
+      --out "$MEASURE/cpu-fp32-a30" --device cpu --dtype fp32 --threads "$THREADS" $EXTRA_DECODE
+    if [[ -f "$MEASURE/cpu-fp32-a30/summary.json" ]]; then
+      "$PY" -m chat_vpa.e1_readings one-pass --table "$MEASURE/cpu-fp32-a30" --drafter a30 \
+        --out "$MEASURE/cpu-fp32-a30" > /dev/null
+    fi
+  else
+    log "the CPU table is skipped: less than $CPU_FP32_GIB GiB of memory is free"
+  fi
+  log "A3-0's tables finished: bash scripts/ncp/e1_step1.sh show-a3"
+}
+
 a3_runs() {
   local variant="${1:-}"
   [[ "$variant" == add || "$variant" == replace ]] \
@@ -652,7 +753,7 @@ for name in ("a3-0", "a3-oracle", "a3"):
     if (out / "count" / name / "count.md").exists():
         print()
         print((out / "count" / name / "count.md").read_text())
-for table, label in (("l4-fp32-a30", "a30"), ("l4-fp32-a3", "a3")):
+for table, label in (("l4-fp32-a30", "a30"), ("l4-bf16-a30", "a30"), ("cpu-fp32-a30", "a30"), ("l4-fp32-a3", "a3")):
     path = out / "measure" / table / f"one-pass-{label}.md"
     if path.exists():
         print()
@@ -682,5 +783,10 @@ case "$ACTION" in
   count-litert)     start_tmux "$SESSION" "$OUT/count-litert.log" "bash scripts/ncp/e1_step1.sh run-count-litert" ;;
   run-count-litert) count_litert; show_litert ;;
   show-litert)      show_litert ;;
-  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert]" ;;
+  count-held)       start_tmux "$SESSION" "$OUT/count-held.log" "bash scripts/ncp/e1_step1.sh run-count-held" ;;
+  run-count-held)   count_held; show_held ;;
+  show-held)        show_held ;;
+  a3-tables)        start_tmux "$SESSION" "$OUT/a3-tables.log" "bash scripts/ncp/e1_step1.sh run-a3-tables" ;;
+  run-a3-tables)    a3_tables_runs; show_a3 ;;
+  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert|count-held|show-held|a3-tables]" ;;
 esac

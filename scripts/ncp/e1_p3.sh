@@ -42,6 +42,12 @@
 #                                        ENGINE_TAGS="sym noise" bash scripts/ncp/e1_p3.sh engine (rule S1), or
 #                                        bash scripts/ncp/e1_diagnose.sh, which runs all of it in order
 #   bash scripts/ncp/e1_p3.sh show-selftest   its reports
+#   bash scripts/ncp/e1_p3.sh held       Section 11.16, its files (CPU, minutes): A1's and A2's copies read back
+#                                        into Transformers directories (OUT/a1-held, OUT/a2-held: each drafter as
+#                                        its copy holds it, every tensor against its float original), how the
+#                                        drafter's graph applies each quantised matrix (OUT/route/readers), and
+#                                        Google's drafter after the symmetries of `sym` (OUT/litert-sym);
+#                                        show-held: the three reports. Then: bash scripts/ncp/e1_step1.sh count-held
 #                                        SYMMETRY ["stream units scale"]: fewer of them write OUT/sym-<names> instead
 #                                        (SYMMETRY=units: OUT/sym-units), to find which one a failed S1 is about;
 #                                        then ENGINE_TAGS="sym-units" bash scripts/ncp/e1_p3.sh engine
@@ -234,6 +240,34 @@ show_selftest() {
   else echo "extract: not run"; fi
 }
 
+# Section 11.16: the copies read back, and how the graph applies each matrix.
+held() {
+  ready
+  [[ -f "$OUT/route/relate.v$ROUTE_VERSION.done" && -f "$OUT/route/relate/mapping.json" ]] \
+    || die "the route has not run (bash scripts/ncp/e1_p3.sh route)"
+  local tag
+  for tag in a1 a2; do
+    [[ -s "$OUT/$tag/$NAME" && -f "$OUT/route/$tag.v$ROUTE_VERSION.done" ]] \
+      || die "$tag's copy is not written (bash scripts/ncp/e1_p3.sh route)"
+  done
+  route_step a1-held extract --model "$OUT/a1/$NAME" --original "$LITERT_MODEL" \
+    --mapping "$OUT/route/relate/mapping.json" --template "$DRAFTER" --out "$OUT/a1-held"
+  route_step a2-held extract --model "$OUT/a2/$NAME" --original "$LITERT_MODEL" \
+    --mapping "$OUT/route/relate/mapping.json" --template "$A2" --out "$OUT/a2-held"
+  route_step readers readers --model "$LITERT_MODEL" --out "$OUT/route/readers"
+  # Google's drafter after the symmetries of the copy `sym`, as a directory: whether it counts as the original.
+  route_step litert-sym extract --model "$LITERT_MODEL" --mapping "$OUT/route/relate/mapping.json" \
+    --template "$DRAFTER" --symmetry stream units scale --out "$OUT/litert-sym"
+  log "written: bash scripts/ncp/e1_p3.sh show-held"
+}
+
+show_held() {
+  local file
+  for file in "$OUT/route/readers/readers.md" "$OUT/a1-held/extract.md" "$OUT/a2-held/extract.md"; do
+    if [[ -f "$file" ]]; then cat "$file"; echo; else echo "not written: $file"; fi
+  done
+}
+
 engine() {
   ready
   check_gpu_free                                       # the speeds need an otherwise idle machine
@@ -321,10 +355,12 @@ case "$ACTION" in
   show-engine) show_engine ;;
   selftest)      selftest ;;
   show-selftest) show_selftest ;;
+  held)          held ;;
+  show-held)     show_held ;;
   all)     ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER"; part repack --model "$LITERT_MODEL"
            log "P3 finished: bash scripts/ncp/e1_p3.sh show" ;;
   inspect) ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER" ;;
   repack)  ready; part repack --model "$LITERT_MODEL" ;;
   show)    show ;;
-  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine|selftest|show-selftest]" ;;
+  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine|selftest|show-selftest|held|show-held]" ;;
 esac
