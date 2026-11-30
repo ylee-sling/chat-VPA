@@ -595,3 +595,369 @@ def test_the_engine_tests_reading_by_hand(tmp_path):
     assert "- E2 does not hold: by the rule, E3 and E4 are not read." in rt.render_engine(unread)
     with pytest.raises(ValueError, match="needs the run of the reference"):
         rt.read_engine({"a1": runs["a1"]})
+
+
+# ---------------------------------------------------------------------------------------------
+# Section 11.15: the file's own drafter read out and written again, and the route read backwards
+# ---------------------------------------------------------------------------------------------
+
+def test_a_weight_of_the_file_goes_back_to_transformers_layout():
+    rng = np.random.default_rng(6)
+    matrix, vector = rng.normal(size=(4, 6)), rng.normal(size=6)
+    cases = [(matrix, "as is", "as is", [4, 6]), (matrix, "transposed", "as is", [6, 4]),
+             (vector, "as is", "minus one", [1, 1, 6]), (vector, "as is", "plus one", [6])]
+    for values, layout, convention, shape in cases:
+        held = rt.transformed(values, layout, convention, shape)
+        assert list(held.shape) == shape
+        assert np.allclose(rt._as_source(held, layout, convention), values, rtol=0, atol=1e-15)
+    # By hand: a transposed matrix, and a weight the file stores minus one.
+    assert rt._as_source(np.array([[1.0, 2.0, 3.0]]), "transposed", "as is").tolist() == [[1.0], [2.0], [3.0]]
+    assert rt._as_source(np.array([[[0.5, -0.25]]]), "as is", "minus one").tolist() == [1.5, 0.75]
+    # One value broadcast over a constant comes back as that value; a constant that is not one value does not.
+    held = rt.transformed(np.array([0.25]), "broadcast", "as is", [1, 1, 3])
+    assert rt._as_source(held, "broadcast", "as is").tolist() == [0.25]
+    with pytest.raises(ValueError, match="holds different values"):
+        rt._as_source(np.array([0.25, 0.5]), "broadcast", "as is")
+
+
+def test_the_files_own_drafter_is_read_out_by_the_mapping():
+    rng = np.random.default_rng(7)
+    reference = {"model.layers.0.self_attn.q_proj.weight": rng.normal(size=(4, 6)),
+                 "model.layers.0.input_layernorm.weight": 1.0 + rng.uniform(1, 3, 6)}
+    view, weights, mapping = _section(reference)
+    state = rt.extract(view, weights, mapping)
+    assert set(state) == set(reference)
+    # What the file holds, by hand: the 8-bit integers times their scales; the norm as float32 plus one.
+    integers, scales = rt.quantise(reference["model.layers.0.self_attn.q_proj.weight"], "INT8", 0)
+    by_hand = integers.reshape(4, 6).astype(np.float64) * scales.astype(np.float64)[:, None]
+    assert np.array_equal(state["model.layers.0.self_attn.q_proj.weight"], by_hand)
+    norm = (reference["model.layers.0.input_layernorm.weight"] - 1.0).astype(np.float32).astype(np.float64) + 1.0
+    assert np.array_equal(state["model.layers.0.input_layernorm.weight"], norm)
+    # Written again by the plan, the weights are the file's bytes: the route's null test through its own quantiser.
+    for w in weights:
+        w.setdefault("argument", False)
+    plan = {"required": [1, 2], "mapping": [{**m, "position": w["position"]}
+                                            for m, w in zip(mapping, weights, strict=True)]}
+    writes, rows = rt._plan(weights, plan, state, "refuse", "mse")
+    for position, data in writes:
+        assert bytes(view[position:position + len(data)]) == data
+    assert max(r["quantisation_error"] for r in rows) < 1e-7
+    # A shared buffer gives each source its values; one source in two buffers must agree with itself.
+    shared = [{**mapping[1], "sources": [mapping[1]["sources"][0],
+                                         {**mapping[1]["sources"][0], "source": "model.layers.1.input_layernorm.weight"}]}]
+    both = rt.extract(view, weights, shared)
+    assert np.array_equal(both["model.layers.0.input_layernorm.weight"], both["model.layers.1.input_layernorm.weight"])
+    twice = [mapping[1], {**mapping[1], "sources": [{**mapping[1]["sources"][0], "convention": "as is"}]}]
+    with pytest.raises(ValueError, match="several buffers whose values differ"):
+        rt.extract(view, weights, twice)
+    with pytest.raises(ValueError, match="not this file's"):
+        rt.extract(view, weights, [{**mapping[0], "buffer": 9}])
+
+
+def test_four_bit_weights_of_the_file_come_back_under_a_permutation():
+    """A 4-bit weight whose channels reach an end of [-8, 7] (Google's do, ``codec``) is written again without an
+    error by the least-squared-error rule, and a permutation of its channels or within them permutes its integers
+    and scales and changes none."""
+    rng = np.random.default_rng(8)
+    integers = rng.integers(-6, 7, size=(5, 8))
+    integers[:, 0] = [-8, 7, -8, -7, 7]                                  # an end of the range in every channel
+    scales = rng.uniform(0.01, 0.2, 5).astype(np.float32)
+    values = integers * scales.astype(np.float64)[:, None]
+    again, again_scales = rt.quantise(values, "INT4", 0, "mse")
+    assert again.reshape(5, 8).tolist() == integers.tolist() and again_scales.tolist() == scales.tolist()
+    rows, columns = rng.permutation(5), rng.permutation(8)
+    moved, moved_scales = rt.quantise(values[rows][:, columns], "INT4", 0, "mse")
+    assert moved.reshape(5, 8).tolist() == integers[rows][:, columns].tolist()
+    assert moved_scales.tolist() == scales[rows].tolist()
+    # A uniform factor moves the scales and no integer.
+    scaled, scaled_scales = rt.quantise(values / 2.0, "INT4", 0, "mse")
+    assert scaled.reshape(5, 8).tolist() == integers.tolist()
+    assert np.allclose(scaled_scales, scales / 2.0, rtol=1e-7, atol=0)
+    # 8-bit weights by max-abs, the file's own rule there.
+    eight = rng.integers(-100, 101, size=(3, 6))
+    eight[:, 1] = [127, -127, 127]
+    eight_scales = rng.uniform(0.001, 0.01, 3).astype(np.float32)
+    back, back_scales = rt.quantise(eight * eight_scales.astype(np.float64)[:, None] * 3.0, "INT8", 0)
+    assert back.reshape(3, 6).tolist() == eight.tolist()
+    assert np.allclose(back_scales, eight_scales * 3.0, rtol=1e-7, atol=0)
+
+
+def _tiny_drafter_and_call():
+    """Transformers' own drafter (the tiny one of test_e1_train, float64, random weights and random layer scalars)
+    and one call of it as its candidate generator makes it, on the tiny target's own keys and states."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4AssistantForCausalLM"):          # pragma: no cover
+        pytest.skip("this transformers release has no Gemma 4 drafter")
+    import tempfile
+
+    from test_e1_train import VOCAB, _drafter_config
+    from test_stage0_cli import write_checkpoint
+
+    torch.manual_seed(5)
+    drafter = transformers.Gemma4AssistantForCausalLM(_drafter_config()).double().eval()
+    generator = torch.Generator().manual_seed(6)
+    with torch.no_grad():
+        for parameter in drafter.parameters():
+            parameter.add_(0.2 * torch.randn(parameter.shape, generator=generator, dtype=torch.float64))
+        for layer in drafter.model.layers:                              # buffers: ones unless a checkpoint sets them
+            layer.layer_scalar.fill_(0.3 + float(torch.rand((), generator=generator)))
+        drafter.masked_embedding.token_ordering.copy_(torch.randperm(VOCAB, generator=generator))
+    with tempfile.TemporaryDirectory() as root:
+        write_checkpoint(Path(root) / "model")
+        target = transformers.Gemma4ForConditionalGeneration.from_pretrained(Path(root) / "model",
+                                                                            dtype=torch.float64).eval()
+    ids = [2] + torch.randint(6, VOCAB, (12,), generator=generator).tolist()
+    q = 9
+    with torch.no_grad():
+        out = target(input_ids=torch.tensor([ids[:q]]), output_hidden_states=True, return_shared_kv_states=True,
+                     use_cache=False)
+    kv = {name: (v[0][:, :, :q + 1], v[1][:, :, :q + 1]) for name, v in out.shared_kv_states.items()}
+    inputs = torch.cat([target.get_input_embeddings()(torch.tensor([[ids[q]]])), out.hidden_states[-1][:, -1:]], -1)
+
+    def call(model):
+        with torch.no_grad():
+            return model(inputs_embeds=inputs, attention_mask=torch.ones(1, q + 1, dtype=torch.long),
+                         position_ids=torch.tensor([[q]]), shared_kv_states=kv, use_cache=False)
+
+    def with_state(state):
+        other = transformers.Gemma4AssistantForCausalLM(_drafter_config()).double().eval()
+        tensors = drafter.state_dict()
+        for key, value in state.items():
+            tensors[key] = torch.from_numpy(np.ascontiguousarray(value)).reshape(tensors[key].shape)
+        other.load_state_dict(tensors)
+        return other
+
+    state = {k: v.numpy().copy() for k, v in drafter.state_dict().items() if v.is_floating_point()}
+    return drafter, state, call, with_state
+
+
+# Gemma 4's RMSNorm computes in float32 whatever the precision of its input, so two float64 drafters that are the
+# same function agree to float32's rounding carried through four normalised layers (seen: 1.1e-6 on logits of
+# order 5); a symmetry that is not one moves the logits at order 1 (the last assertions).
+SAME = {"rtol": 1e-4, "atol": 2e-5}
+
+
+def test_the_symmetries_leave_transformers_own_drafter_as_it_was():
+    drafter, state, call, with_state = _tiny_drafter_and_call()
+    before = call(drafter)
+    assert float(before.logits.max() - before.logits.min()) > 1.0        # logits of a useful size
+    for kinds in (["stream"], ["units"], ["scale"], list(rt.SYMMETRIES)):
+        new, how = rt.symmetric(state, kinds, seed=1)
+        assert set(new) == set(state) and how["seed"] == 1 and set(how) == {"seed", *kinds}
+        after = call(with_state(new))
+        assert np.allclose(after.logits.numpy(), before.logits.numpy(), **SAME), kinds
+        assert np.allclose(after.last_hidden_state.numpy(), before.last_hidden_state.numpy(), **SAME), kinds
+        assert int(after.logits.argmax()) == int(before.logits.argmax())
+        # Other numbers: most weights moved, and by a lot.
+        moved = [k for k in state if not np.allclose(new[k].reshape(-1), state[k].reshape(-1), rtol=0.05, atol=0)]
+        assert len(moved) >= {"stream": 40, "units": 12, "scale": 30}[kinds[0]] or len(kinds) > 1, kinds
+    new, how = rt.symmetric(state, rt.SYMMETRIES, seed=1)
+    # On the stream: two projections, the table under both of its names, the centroids, the final norm, and per
+    # layer five matrices and four norms: 6 + 4 * 9 = 42.
+    assert how["stream"] == {"width": 32, "weights_moved": 42} and how["units"] == {str(k): 64 for k in range(4)}
+    assert how["scale"]["stream"] == {"0": 2.0, "1": 3.0, "2": 4.0, "3": 5.0}
+    # What the scalings are, by hand, on layer 1 (no permutation): the stream into it times 3.
+    scaled, _ = rt.symmetric(state, ["scale"])
+    layer = "model.layers.1."
+    assert np.allclose(scaled["model.layers.0.layer_scalar"], state["model.layers.0.layer_scalar"] * 3 / 2)
+    assert np.allclose(scaled[layer + "layer_scalar"], state[layer + "layer_scalar"] * 4 / 3)
+    for name, factor in (("post_attention_layernorm", 3), ("post_feedforward_layernorm", 3), ("input_layernorm", 3),
+                         ("pre_feedforward_layernorm", 2)):
+        assert np.allclose(scaled[layer + name + ".weight"], state[layer + name + ".weight"] * factor)
+    for name, factor in (("mlp.gate_proj", 0.5), ("mlp.up_proj", 0.5), ("mlp.down_proj", 1), ("self_attn.q_proj", 1),
+                         ("self_attn.o_proj", 1), ("self_attn.q_norm", 1)):
+        assert np.allclose(scaled[layer + name + ".weight"], state[layer + name + ".weight"] * factor)
+    assert np.allclose(scaled["pre_projection.weight"], state["pre_projection.weight"] * 2)
+    assert np.allclose(scaled["model.norm.weight"], state["model.norm.weight"] * 2)
+    for name in ("lm_head.weight", "model.embed_tokens.weight", "post_projection.weight",
+                 "masked_embedding.centroids.weight"):
+        assert np.allclose(scaled[name], state[name] / 2)
+    # The checks have teeth: each of these is the symmetric drafter with one piece left as it was, which is what a
+    # weight in another role, or a vector stored under another convention, would amount to in a file.
+    reference = before.logits.numpy()
+    broken = [("a pre-feed-forward norm taken for another vector", "model.layers.2.pre_feedforward_layernorm.weight"),
+              ("a post-attention norm left out", "model.layers.0.post_attention_layernorm.weight"),
+              ("a layer scalar left out", "model.layers.1.layer_scalar"),
+              ("an input projection left out", "pre_projection.weight"),
+              ("a gate projection left out", "model.layers.3.mlp.gate_proj.weight"),
+              ("a norm on the stream left unpermuted", "model.layers.1.input_layernorm.weight"),
+              ("the token table left out", "lm_head.weight")]
+    for what, key in broken:
+        wrong = dict(new)
+        wrong[key] = state[key]
+        if key == "lm_head.weight":
+            wrong["model.embed_tokens.weight"] = state[key]              # tied: one tensor in Transformers
+        moved = call(with_state(wrong)).logits.numpy()
+        assert float(np.abs(moved - reference).max()) > 0.05, what
+    # A norm stored minus one does not survive the scalings: scaling (w - 1) is not scaling w.
+    key = "model.layers.2.post_feedforward_layernorm.weight"
+    wrong = dict(scaled)
+    wrong[key] = (state[key] - 1.0) * 4.0 + 1.0
+    assert float(np.abs(call(with_state(wrong)).logits.numpy() - reference).max()) > 0.05
+    # What it refuses.
+    with pytest.raises(ValueError, match="no symmetry called mirror"):
+        rt.symmetric(state, ["mirror"])
+    with pytest.raises(ValueError, match="where it meets the residual stream is not known"):
+        rt.symmetric({**state, "model.layers.0.adapter.weight": np.zeros((2, 2))}, ["stream"])
+    with pytest.raises(ValueError, match="needs model.layers.0.layer_scalar"):
+        rt.symmetric({k: v for k, v in state.items() if k != "model.layers.0.layer_scalar"}, ["scale"])
+    with pytest.raises(ValueError, match="its rows are not the stream's 32"):
+        rt.symmetric({**state, "model.layers.0.mlp.down_proj.weight": np.zeros((31, 64))}, ["stream"])
+
+
+def test_noise_of_the_size_asked_for_on_the_weights_named():
+    rng = np.random.default_rng(9)
+    state = {"a": rng.normal(size=(6, 8)), "b": rng.normal(size=(6, 8)) * 30.0, "c": rng.normal(size=5)}
+    out = rt.with_noise(state, ["b", "a", "a"], 0.19, seed=3)
+    assert out["c"] is state["c"]
+    for key in ("a", "b"):
+        assert np.linalg.norm(out[key] - state[key]) / np.linalg.norm(state[key]) == pytest.approx(0.19, rel=1e-12)
+    # Its own draws per weight, the same for the same seed, others for another.
+    assert not np.allclose((out["a"] - state["a"]) * 30.0, out["b"] - state["b"], rtol=0, atol=1e-3)
+    assert np.array_equal(rt.with_noise(state, ["a", "b"], 0.19, seed=3)["a"], out["a"])
+    assert not np.array_equal(rt.with_noise(state, ["a", "b"], 0.19, seed=4)["a"], out["a"])
+    assert np.array_equal(rt.with_noise(state, ["a"], 0.0)["a"], state["a"])
+    with pytest.raises(ValueError, match="cannot be negative"):
+        rt.with_noise(state, ["a"], -0.1)
+    # What a patch refuses before it reads anything.
+    for arguments, why in (({"own": True, "weights": Path("a1")}, "goes with neither"),
+                           ({"own": True, "control": True}, "goes with neither"),
+                           ({"null": True, "noise": 0.1}, "takes neither"),
+                           ({"null": True, "symmetry": ["units"]}, "takes neither")):
+        given = {"weights": None, "mapping": {"version": rt.MAPPING_VERSION}, **arguments}
+        with pytest.raises(ValueError, match=why):
+            rt.patch(Path("nowhere.litertlm"), Path("copy.litertlm"), **given)
+    with pytest.raises(ValueError, match="--weights or --own"):
+        rt.patch(Path("nowhere.litertlm"), Path("copy.litertlm"), None, {"version": rt.MAPPING_VERSION})
+
+
+def test_the_input_projection_by_half_of_its_input():
+    rng = np.random.default_rng(10)
+    a1 = rng.normal(size=(4, 12))                                        # Transformers: [width, 2 H], H = 6
+    held = a1.copy()
+    held[:, :6] *= 0.25                                                  # a file whose embedding half is 4x smaller
+    held[:, 6:] = 0.5 * held[:, 6:] + rng.normal(size=(4, 6))            # and whose other half is only related
+    by_hand = []
+    for columns in (slice(0, 6), slice(6, 12)):
+        p, r = held[:, columns], a1[:, columns]
+        by_hand.append((np.linalg.norm(p) / np.linalg.norm(r), (p * r).sum() / np.linalg.norm(p) / np.linalg.norm(r)))
+    halves = rt._halves(held, a1)
+    assert [h["half"] for h in halves] == ["the token's embedding", "the activations"]
+    assert [(h["norm_ratio"], h["cosine"]) for h in halves] == [pytest.approx(x) for x in by_hand]
+    assert halves[0]["norm_ratio"] == pytest.approx(0.25) and halves[0]["cosine"] == pytest.approx(1.0)
+    # Beside the placement of a file's input projection, which the file holds transposed here.
+    data = np.ascontiguousarray(held.T, dtype=np.float32).tobytes()
+    w = {"buffer": 3, "short": "pre", "shape": [12, 4], "type": "FLOAT32", "quantised": False, "quantisation": None,
+         "position": 0, "bytes": len(data), "tensors": [{"shape": [12, 4], "quantisation": None}]}
+    mapping = [{"buffer": 3, "short": "pre", "sources": [{"source": "pre_projection.weight", "role": "pre_projection",
+                                                           "kind": "matrix", "layout": "transposed",
+                                                           "convention": "as is"}]}]
+    (row,) = rt.evidence_for(memoryview(data), [w], mapping, {"pre_projection.weight": a1})
+    assert [(h["norm_ratio"], h["cosine"]) for h in row["halves"]] == [pytest.approx(x, rel=1e-6) for x in by_hand]
+    result = {"model": "m", "section": 11, "subgraphs": [0], "assistant": "a1", "weights": 1, "required": [3],
+              "mapped": 1, "layers": [], "unplaced": [], "reference_scalars": {}, "shared": [],
+              "names_disagreeing": [], "sources_in_several_buffers": {}, "problems": [], "evidence": [row],
+              "residual_scalars": [], "constants": []}
+    assert ("pre by half of its input (the file's columns against A1's): the token's embedding: 0.250 of A1's size, "
+            "cosine 1.000; the activations: ") in rt.render_relate(result)
+
+
+def test_a_safetensors_file_written_by_hand_and_a_templates_tensors_replaced(tmp_path):
+    numpy_files = pytest.importorskip("safetensors.numpy")
+    rng = np.random.default_rng(11)
+    table = rng.normal(size=(5, 4)).astype(np.float32)
+    template = {"lm_head.weight": table, "model.norm.weight": rng.normal(size=4).astype(np.float16),
+                "model.layers.0.layer_scalar": np.array([0.5], dtype=np.float32),
+                "masked_embedding.centroids.weight": rng.normal(size=(2, 4)).astype(np.float32),
+                "masked_embedding.token_ordering": np.arange(5, dtype=np.int64)[::-1].copy()}
+    numpy_files.save_file(template, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    metadata, tensors = rt.read_safetensors_raw(tmp_path / "model.safetensors")
+    assert metadata == {"format": "pt"} and tensors["masked_embedding.token_ordering"][:2] == ("I64", [5])
+    assert tensors["model.norm.weight"][2] == template["model.norm.weight"].tobytes()
+    # The file's drafter over its namesakes: the table under the name the template saved it by, a vector in the
+    # template's shape, everything else kept byte for byte.
+    state = {"model.embed_tokens.weight": rng.normal(size=(5, 4)), "model.norm.weight": rng.normal(size=(1, 1, 4)),
+             "model.layers.0.layer_scalar": np.array([0.25])}
+    new, replaced, kept = rt.replace_tensors(tensors, state)
+    assert sorted(replaced) == ["lm_head.weight", "model.layers.0.layer_scalar", "model.norm.weight"]
+    assert sorted(k["name"] for k in kept) == ["masked_embedding.centroids.weight", "masked_embedding.token_ordering"]
+    rt.write_safetensors(tmp_path / "out.safetensors", new, metadata)
+    back = numpy_files.load_file(str(tmp_path / "out.safetensors"))      # the safetensors package reads it
+    assert set(back) == set(template)
+    assert np.array_equal(back["lm_head.weight"], state["model.embed_tokens.weight"].astype(np.float32))
+    assert back["model.norm.weight"].dtype == np.float32 and np.array_equal(
+        back["model.norm.weight"], state["model.norm.weight"].reshape(4).astype(np.float32))
+    assert back["model.layers.0.layer_scalar"].tolist() == [0.25]
+    for name in ("masked_embedding.centroids.weight", "masked_embedding.token_ordering"):
+        assert back[name].dtype == template[name].dtype and np.array_equal(back[name], template[name])
+    assert rt.read_safetensors_raw(tmp_path / "out.safetensors")[0] == {"format": "pt"}
+    # Refused: a matrix of another shape (a transposed one), and a tensor the template does not hold.
+    with pytest.raises(ValueError, match=r"lm_head.weight: the file holds shape \[4, 5\], the template \[5, 4\]"):
+        rt.replace_tensors(tensors, {"model.embed_tokens.weight": np.zeros((4, 5))})
+    with pytest.raises(ValueError, match="the template does not hold model.layers.7.layer_scalar"):
+        rt.replace_tensors(tensors, {"model.layers.7.layer_scalar": np.array([1.0])})
+
+
+def test_the_self_tests_rule_by_hand(tmp_path):
+    """S1 of Section 11.15: s(the same function in other numbers) / s(Google's file) inside [0.90, 1.10]."""
+    google = _engine_dir(tmp_path / "google", [9.0, 10.0, 11.0])
+    control = _engine_dir(tmp_path / "control", [20.0, 20.0, 20.0])
+    cases = {"kept": ([9.5, 10.0, 10.5], "inside [0.90, 1.10]: the route keeps Google's drafter"),
+             "lost": ([19.0, 20.0, 21.0], "below 0.90: the route does NOT keep Google's drafter"),
+             "between": ([10.0, 10.0, 14.0], "not resolved (the interval is not inside [0.90, 1.10])")}
+    for name, (seconds, reading) in cases.items():
+        runs = {"google": google, "control": control, "sym": _engine_dir(tmp_path / name, seconds),
+                "noise": _engine_dir(tmp_path / f"{name}-noise", [12.0, 12.0, 12.0])}
+        r = rt.read_engine(runs, resamples=400)
+        rules = {(x["rule"], x["numerator"]): x for x in r["ratios"]}
+        s1 = rules[("S1", "sym")]
+        assert s1["ratio"]["point"] == pytest.approx((300 / sum(seconds)) / (300 / 30.0))
+        assert s1["reading"].startswith(reading), name
+        assert ("E4", "sym") not in rules and ("E4", "noise") in rules   # the noise copy is described, not read
+        assert r["tokens_per_round"]["noise"]["point"] == pytest.approx((10 / 12) / 0.5)
+        assert f"- S1: s(sym) / s(google) = {s1['ratio']['point']:.3f}" in rt.render_engine(r)
+    # By hand, the middle case: the three prompts' resamples run from 30 / 34 to 30 / 30, which leaves the band.
+    assert 30 / 34 < 0.90 < 30 / 30
+    # A copy of fewer symmetries (sym-units) is read by S1 too; another tag can be named as such a copy.
+    r = rt.read_engine({"google": google, "sym-units": _engine_dir(tmp_path / "u", [9.0, 10.0, 11.0]),
+                        "symbols": _engine_dir(tmp_path / "s", [9.0, 10.0, 11.0])}, resamples=200)
+    assert [(x["rule"], x["numerator"]) for x in r["ratios"]] == [("S1", "sym-units"), ("E4", "symbols")]
+    r = rt.read_engine({"google": google, "again": _engine_dir(tmp_path / "again", [9.0, 10.0, 11.0])},
+                       resamples=200, same=("again",))
+    assert [x["rule"] for x in r["ratios"]] == ["S1"] and r["ratios"][0]["ratio"]["point"] == pytest.approx(1.0)
+
+
+def test_transformers_loads_a_drafter_written_over_its_template(tmp_path):
+    """The route read backwards, without the file: a drafter's tensors written over a template's directory by
+    ``replace_tensors`` and ``write_safetensors`` load in Transformers and compute what they should. The tensors
+    written are the template's own drafter after the three symmetries, so the loaded drafter must be the
+    template's function in other numbers; what the template alone holds (the token ordering) is kept."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    drafter, state, call, _ = _tiny_drafter_and_call()
+    template = tmp_path / "template"
+    drafter.save_pretrained(template)
+    (file,) = sorted(template.glob("*.safetensors"))
+    metadata, tensors = rt.read_safetensors_raw(file)
+    new, how = rt.symmetric(state, rt.SYMMETRIES, seed=2)
+    written, replaced, kept = rt.replace_tensors(tensors, new)
+    assert [k["name"] for k in kept] == ["masked_embedding.token_ordering"]
+    assert len(replaced) == len(tensors) - 1 and all(written[name][0] == "F32" for name in replaced)
+    out = tmp_path / "read-out"
+    out.mkdir()
+    (out / "config.json").write_text((template / "config.json").read_text())
+    rt.write_safetensors(out / file.name, written, metadata)
+    loaded = transformers.Gemma4AssistantForCausalLM.from_pretrained(out, dtype=torch.float64).eval()
+    assert torch.equal(loaded.masked_embedding.token_ordering, drafter.masked_embedding.token_ordering)
+    assert loaded.lm_head.weight is loaded.model.embed_tokens.weight                 # still tied
+    table = np.asarray(new["lm_head.weight"], dtype=np.float32)
+    assert np.array_equal(loaded.lm_head.weight.detach().numpy().astype(np.float32), table)
+    scalars = [float(layer.layer_scalar) for layer in loaded.model.layers]
+    assert scalars == pytest.approx([float(new[f"model.layers.{k}.layer_scalar"][0]) for k in range(4)], rel=1e-6)
+    assert scalars != pytest.approx([float(state[f"model.layers.{k}.layer_scalar"][0]) for k in range(4)], rel=1e-2)
+    before, after = call(drafter), call(loaded)
+    # float32 weights in a float64 drafter: its rounding beside the norms' (SAME's reason).
+    assert np.allclose(after.logits.numpy(), before.logits.numpy(), **SAME)
+    assert np.allclose(after.last_hidden_state.numpy(), before.last_hidden_state.numpy(), **SAME)
+    assert int(after.logits.argmax()) == int(before.logits.argmax())

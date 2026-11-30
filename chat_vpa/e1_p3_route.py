@@ -14,6 +14,12 @@ without torch (``litert-lm-builder``, a dependency of ``litert-lm``, carries the
     python -m chat_vpa.e1_p3_route read-engine --run google=DIR --run a1=DIR --run a2=DIR --run control=DIR \\
         --out runs/e1-p3/engine
     python -m chat_vpa.e1_p3_route compare --a FILE --b FILE --out runs/e1-p3/route/compare
+    python -m chat_vpa.e1_p3_route patch --model FILE --mapping .../mapping.json --own \\
+        --symmetry stream units scale --out runs/e1-p3/sym/FILE_NAME
+    python -m chat_vpa.e1_p3_route patch --model FILE --mapping .../mapping.json --own --noise 0.19 \\
+        --out runs/e1-p3/noise/FILE_NAME
+    python -m chat_vpa.e1_p3_route extract --model FILE --mapping .../mapping.json --template A1_DIR \\
+        --out runs/e1-p3/litert-drafter
 
 **The drafter's weights** are the buffers of the drafter section that hold bytes in it: quantised matrices (4- and
 8-bit with per-channel scales in Google's file) and float vectors and scalars. A buffer can be read by several
@@ -90,6 +96,27 @@ accepted draft costs.
 to E4 of docs/e1.md, Section 11.14 (``read_engine``).
 
 ``compare`` sets two files side by side: each section's bytes and items and, for the LLM metadata, its fields.
+
+**The route tested on the file's own drafter** (docs/e1.md, Section 11.15). The engine test found A1's and A2's
+copies drafting nothing that verification accepts. Three tools tell the route's own faults from the rest:
+
+- ``patch --own`` writes the file's own drafter: ``extract`` reads every mapped weight out under Transformers'
+  names and in Transformers' layout (the mapping read backwards), and the plan writes it as it writes any drafter.
+  ``--symmetry`` first puts the drafter through exact symmetries of Transformers' drafter (``symmetric``: a
+  permutation of the residual stream, permutations of the feed-forward units, scalings that cancel), so the copy
+  holds the same function in other numbers: nearly every byte of the drafter changes, and LiteRT-LM must draft
+  with it as with Google's file if every weight is what the mapping says, lies as it says, is stored as it says,
+  and its scales are read as written. Rule S1 (``read_engine``) reads it. A weight in another role, a vector
+  stored under another convention or a scale the engine ignores does not survive it (tested on Transformers'
+  drafter, with each broken in turn).
+- ``patch --own --noise R`` adds Gaussian noise of R times each 4-bit weight's size before quantisation: what a
+  perturbation of the size of the copies' quantisation errors costs a drafter that works.
+- ``extract`` writes the file's own drafter as a directory that Transformers loads (``as_transformers``), on
+  A1's directory as the template. ``e1_count`` then counts what it accepts on the float target in PyTorch, with
+  each draft its best token over the whole vocabulary, as the LiteRT graph drafts: the route read backwards.
+
+``relate`` also reports the input projection by half of its input (the columns that read the last token's
+embedding, and those that read the previous activations), against A1's.
 """
 
 from __future__ import annotations
@@ -123,8 +150,9 @@ from chat_vpa.e1_p3 import (
     section_table,
 )
 
-__all__ = ["ROLES", "assign_roles", "buffer_roles", "codec", "compare", "decode_integers", "encode_integers",
-           "mapping_for", "patch", "quantise", "read_engine", "read_graph", "relate", "role_of", "weights_of"]
+__all__ = ["ROLES", "SYMMETRIES", "as_transformers", "assign_roles", "buffer_roles", "codec", "compare",
+           "decode_integers", "encode_integers", "extract", "mapping_for", "patch", "quantise", "read_engine",
+           "read_graph", "relate", "replace_tensors", "role_of", "symmetric", "weights_of", "with_noise", "write_safetensors"]
 
 QMAX = {"INT4": 7, "INT8": 127, "INT16": 32_767}
 RULES = ("maxabs", "mse")
@@ -177,6 +205,19 @@ SOURCES = {
 SKIP_SCALE = "skip_scale"
 NORM_MARKERS = ("RSQRT", "SQRT", "POW")
 MAPPING_VERSION = 2                # relate's mapping.json: 2 places the residual stream's scalars
+# The exact symmetries of ``symmetric`` (docs/e1.md, Section 11.15), and where the drafter's residual stream meets
+# each of Transformers' tensors: by the end of its name.
+SYMMETRIES = ("stream", "units", "scale")
+SCALES = (2.0, 3.0, 4.0, 5.0)      # the stream entering layer L is multiplied by SCALES[L % 4]
+INPUT_SCALE, MLP_SCALE, OUTPUT_SCALE = 3.0, 2.0, 2.0
+STREAM_ROWS = ("pre_projection.weight", "self_attn.o_proj.weight", "mlp.down_proj.weight")
+TABLE_KEYS = ("model.embed_tokens.weight", "lm_head.weight")
+OUTPUT_READERS = ("post_projection.weight", *TABLE_KEYS, "masked_embedding.centroids.weight")
+STREAM_COLUMNS = ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+                  "mlp.gate_proj.weight", "mlp.up_proj.weight", *OUTPUT_READERS)
+STREAM_VECTORS = ("input_layernorm.weight", "post_attention_layernorm.weight", "pre_feedforward_layernorm.weight",
+                  "post_feedforward_layernorm.weight", "model.norm.weight")
+OFF_STREAM = ("layer_scalar", "q_norm.weight", "k_norm.weight", "v_norm.weight", "token_ordering")
 SMALL = 4_096                      # float32 constants up to this size carry their values (a broadcast 1, a scale)
 ACTIVATIONS = ("GELU", "TANH", "LOGISTIC")
 ARGUMENT = "jax2tf_arg_"
@@ -911,6 +952,37 @@ def transformed(values: np.ndarray, layout: str, convention: str, shape: Sequenc
     return out + CONVENTIONS[convention]
 
 
+def _as_source(values: np.ndarray, layout: str, convention: str) -> np.ndarray:
+    """A weight of the file as Transformers holds it: the inverse of ``transformed`` (a vector comes back flat, a
+    ``broadcast`` constant as its one value)."""
+    out = np.asarray(values, dtype=np.float64) - CONVENTIONS[convention]
+    if layout == "broadcast":
+        flat = out.reshape(-1)
+        if not np.all(flat == flat[0]):
+            raise ValueError("a constant placed as one broadcast scalar holds different values")
+        return flat[:1].copy()
+    if layout == "transposed":
+        return np.ascontiguousarray(out.T)
+    if len([d for d in out.shape if d != 1]) <= 1:
+        return out.reshape(-1).copy()
+    return out.copy()
+
+
+def _halves(x: np.ndarray, a: np.ndarray) -> list[dict[str, Any]]:
+    """The input projection by half of its input, in Transformers' layout [width, 2 H]: the columns that read the
+    last token's embedding, then those that read the previous activations (the order of Transformers' candidate
+    generator and of LiteRT-LM's drafting loop). A convention that scales one half of the drafter's input would
+    show as different size ratios of the two halves."""
+    half = a.shape[1] // 2
+    out = []
+    for name, columns in (("the token's embedding", slice(0, half)), ("the activations", slice(half, 2 * half))):
+        p, r = x[:, columns], a[:, columns]
+        norms = float(np.linalg.norm(p)), float(np.linalg.norm(r))
+        out.append({"half": name, "norm_ratio": norms[0] / norms[1] if norms[1] > 0 else math.inf,
+                    "cosine": float((p * r).sum() / max(norms[0] * norms[1], 1e-300))})
+    return out
+
+
 def mapping_for(weights: Sequence[dict[str, Any]], assignments: Sequence[dict[str, Any]],
                 graphs: dict[int, dict[str, Any]], reference: dict[str, np.ndarray]) -> dict[str, Any]:
     """The mapping per buffer from the roles found in every analysed graph (the union of each buffer's sources), what
@@ -1008,6 +1080,9 @@ def evidence_for(view: memoryview, weights: Sequence[dict[str, Any]], mapping: S
                     row["quantising_the_reference"] = _relative(back, a)
                 row["spectrum_ratio"] = [float(p / r) if r > 0 else math.inf
                                          for p, r in zip(_spectrum(x), _spectrum(a), strict=False)]
+                if s.get("role") == "pre_projection" and reference[s["source"]].ndim == 2:
+                    row["halves"] = _halves(_as_source(x.reshape(a.shape), s["layout"], s["convention"]),
+                                            reference[s["source"]])
             else:
                 plain = transformed(reference[s["source"]], s["layout"], "as is", w["shape"])
                 row["by_convention"] = {c: _relative(x, plain + shift) for c, shift in CONVENTIONS.items()}
@@ -1126,6 +1201,12 @@ def render_relate(result: dict[str, Any]) -> str:
                      f"{e['relative_error']:.3f} | {e['cosine']:.3f} | {e.get('after_row_scales', math.nan):.3f} | "
                      f"{e.get('after_column_scales', math.nan):.3f} | {e.get('after_both', math.nan):.3f} | "
                      f"{e.get('quantising_the_reference', math.nan):.3f} | {spectrum} |")
+    for e in result["evidence"]:
+        if e.get("halves"):
+            lines += ["", f"{e['short']} by half of its input (the file's columns against A1's): " + "; ".join(
+                f"{h['half']}: {h['norm_ratio']:.3f} of A1's size, cosine {h['cosine']:.3f}" for h in e["halves"])
+                + ". (A convention that scales one half of the drafter's input would give the halves different "
+                "sizes.)"]
     lines += ["", "| vector or scalar | shape | source | stored (graph) | relative error as is / minus one / plus one |",
               "|---|---|---|---|---|"]
     for e in result["evidence"]:
@@ -1150,6 +1231,156 @@ def render_relate(result: dict[str, Any]) -> str:
     lines += [f"| {row['short']} | {row['shape']} | {row['type']} | {row['readers']} | {_values_text(row)} |"
               for row in result["constants"]]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# The file's own drafter: read out, and written again as the same function in other numbers (Section 11.15)
+# ---------------------------------------------------------------------------------------------
+
+def extract(view: memoryview, weights: Sequence[dict[str, Any]], mapping: Sequence[dict[str, Any]]
+            ) -> dict[str, np.ndarray]:
+    """The file's own drafter under Transformers' names and in Transformers' layout: every mapped weight,
+    dequantised and taken back through its layout and convention (``_as_source``). A shared buffer gives each of
+    its sources its values; a source that several buffers hold must have the same values in all of them."""
+    by_buffer = {w["buffer"]: w for w in weights}
+    out: dict[str, np.ndarray] = {}
+    for m in mapping:
+        w = by_buffer.get(m["buffer"])
+        if w is None or ("position" in m and w["position"] != m["position"]):
+            raise ValueError(f"{m['short']}: the mapping is not this file's (buffer {m['buffer']})")
+        x = _dequantised(view, w)
+        for s in m["sources"]:
+            value = _as_source(x, s["layout"], s["convention"])
+            if s["source"] in out and not np.array_equal(out[s["source"]], value):
+                raise ValueError(f"{s['source']} is held by several buffers whose values differ")
+            out[s["source"]] = value
+    return out
+
+
+def _layers_of(state: dict[str, np.ndarray]) -> list[int]:
+    return sorted({int(k.split(".")[2]) for k in state if k.startswith("model.layers.")})
+
+
+def _meets_stream(key: str) -> str | None:
+    for kind, names in (("rows", STREAM_ROWS), ("columns", STREAM_COLUMNS), ("vector", STREAM_VECTORS),
+                        ("off", OFF_STREAM)):
+        if key.endswith(names):
+            return kind
+    return None
+
+
+def symmetric(state: dict[str, np.ndarray], kinds: Sequence[str], seed: int = 0
+              ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """The same drafter in other numbers: ``state`` (Transformers' names and layout) after the exact symmetries
+    named in ``kinds``, and what was done. Every one of them leaves the drafter's function unchanged, in
+    Transformers' ``Gemma4AssistantForCausalLM`` (tested against its own forward pass) and in any graph that
+    computes the same function with the weights in the roles the mapping gives them.
+
+    - ``stream``: one permutation of the residual stream's dimensions. The rows of what writes to the stream (the
+      input projection, every output and down projection), the columns of what reads it (every query, gate and
+      up projection, the output projection, the token table, the centroids) and every normalisation's weight on
+      it move together; an RMS norm does not care about the order of its dimensions. A weight whose place on the
+      stream is not known stops it.
+    - ``units``: per layer, one permutation of the feed-forward units (the rows of the gate and up projections,
+      the columns of the down projection).
+    - ``scale``: uniform scalings that cancel. Per layer L, with c = ``SCALES[L % 4]``: the stream that enters
+      the layer times c (the input projection for L = 0, else layer L - 1's scalar), both post-norms times c and
+      the layer's scalar over c (its input norms do not see a scale, and its output is what it was); the input
+      norm times ``INPUT_SCALE`` (only the query reads it, and the query's norm removes a scale); the
+      pre-feed-forward norm times ``MLP_SCALE`` and the gate and up projections over it; and the final norm
+      times ``OUTPUT_SCALE`` with the token table, the output projection and the centroids over it. Every factor
+      on a norm's input is above 1, so the norms' epsilon weighs less than before, never more. A uniform factor
+      moves a quantised matrix's scales and none of its integers.
+
+    What each one tests when the result is written into the file and drafts as before: ``stream`` and ``units``
+    that every matrix lies as the mapping says and that per-channel scales are written along the right
+    dimension; ``scale`` that every vector is what the mapping calls it and is stored as the mapping says (a
+    weight stored minus one, or a pre-feed-forward norm taken for a post-attention norm, does not survive it),
+    that the layer scalars are the layers' scalars, and that the engine reads the scales that were written."""
+    unknown = sorted(set(kinds) - set(SYMMETRIES))
+    if unknown:
+        raise ValueError(f"no symmetry called {', '.join(unknown)} (there are: {', '.join(SYMMETRIES)})")
+    out = {k: np.array(v, dtype=np.float64) for k, v in state.items()}
+    layers = _layers_of(out)
+    rng = np.random.default_rng(seed)
+    done: dict[str, Any] = {"seed": seed}
+
+    def need(key: str) -> str:
+        if key not in out:
+            raise ValueError(f"the symmetry needs {key}, which the drafter's weights do not hold")
+        return key
+
+    if "stream" in kinds:
+        width = out[need("pre_projection.weight")].shape[0]
+        order = rng.permutation(width)
+        moved = 0
+        for key, value in out.items():
+            kind = _meets_stream(key)
+            if kind is None:
+                raise ValueError(f"{key}: where it meets the residual stream is not known; the stream is not "
+                                 "permuted")
+            if kind == "off":
+                continue
+            axis = {"rows": 0, "columns": 1, "vector": 0}[kind]
+            if kind == "vector":
+                value = value.reshape(-1)
+            if value.ndim <= axis or value.shape[axis] != width:
+                raise ValueError(f"{key} has shape {list(value.shape)}: its {kind} are not the stream's {width}")
+            out[key] = np.take(value, order, axis=axis)
+            moved += 1
+        done["stream"] = {"width": int(width), "weights_moved": moved}
+    if "units" in kinds:
+        done["units"] = {}
+        for layer in layers:
+            gate, up, down = (need(f"model.layers.{layer}.mlp.{n}_proj.weight") for n in ("gate", "up", "down"))
+            order = rng.permutation(out[gate].shape[0])
+            out[gate], out[up], out[down] = out[gate][order], out[up][order], out[down][:, order]
+            done["units"][str(layer)] = int(order.size)
+    if "scale" in kinds:
+        done["scale"] = {"stream": {}, "input_norm": INPUT_SCALE, "pre_feedforward_norm": MLP_SCALE,
+                         "final_norm": OUTPUT_SCALE}
+        for layer in layers:
+            c = SCALES[layer % len(SCALES)]
+            key = need("pre_projection.weight" if layer == layers[0] else f"model.layers.{layer - 1}.layer_scalar")
+            out[key] = out[key] * c
+            for name in ("post_attention_layernorm", "post_feedforward_layernorm"):
+                key = need(f"model.layers.{layer}.{name}.weight")
+                out[key] = out[key] * c
+            key = need(f"model.layers.{layer}.layer_scalar")
+            out[key] = out[key] / c
+            key = need(f"model.layers.{layer}.input_layernorm.weight")
+            out[key] = out[key] * INPUT_SCALE
+            key = need(f"model.layers.{layer}.pre_feedforward_layernorm.weight")
+            out[key] = out[key] * MLP_SCALE
+            for name in ("gate", "up"):
+                key = need(f"model.layers.{layer}.mlp.{name}_proj.weight")
+                out[key] = out[key] / MLP_SCALE
+            done["scale"]["stream"][str(layer)] = c
+        key = need("model.norm.weight")
+        out[key] = out[key] * OUTPUT_SCALE
+        readers = [k for k in out if k.endswith(OUTPUT_READERS)]
+        if not any(k.endswith(TABLE_KEYS) for k in readers):
+            raise ValueError("the symmetry needs the token table, which the drafter's weights do not hold")
+        for key in readers:
+            out[key] = out[key] / OUTPUT_SCALE
+    return out, done
+
+
+def with_noise(state: dict[str, np.ndarray], keys: Sequence[str], relative: float, seed: int = 0
+               ) -> dict[str, np.ndarray]:
+    """``state`` with seeded Gaussian noise added to the tensors named in ``keys`` (in sorted order), each of
+    ``relative`` times the tensor's own Frobenius norm: a perturbation of the size of a quantisation error, where
+    a rounding error is not Gaussian."""
+    if relative < 0:
+        raise ValueError("the noise's relative size cannot be negative")
+    out = dict(state)
+    rng = np.random.default_rng(seed)
+    for key in sorted(set(keys)):
+        value = np.asarray(state[key], dtype=np.float64)
+        noise = rng.standard_normal(value.shape)
+        size = float(np.linalg.norm(noise))
+        out[key] = value + noise * (relative * float(np.linalg.norm(value)) / size if size > 0 else 0.0)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1361,10 +1592,17 @@ def _null_plan(view: memoryview, weights: Sequence[dict[str, Any]]) -> list[tupl
 
 
 def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] | None,
-          null: bool = False, shared: str = "refuse", int4: str = "mse", control: bool = False) -> dict[str, Any]:
-    """The module docstring's ``patch``."""
-    if not null and (weights is None or mapping is None):
-        raise ValueError("a patch needs --weights and --mapping, or --null")
+          null: bool = False, shared: str = "refuse", int4: str = "mse", control: bool = False,
+          own: bool = False, symmetry: Sequence[str] = (), noise: float = 0.0, seed: int = 0) -> dict[str, Any]:
+    """The module docstring's ``patch``. ``own`` writes the file's own drafter (``extract``) instead of
+    ``weights``'; ``symmetry`` writes the drafter after ``symmetric``'s exact symmetries; ``noise`` adds
+    ``with_noise`` to its 4-bit weights before they are quantised."""
+    if own and (weights is not None or null or control):
+        raise ValueError("--own writes the file's own drafter: it goes with neither --weights, --null nor --control")
+    if null and (symmetry or noise):
+        raise ValueError("the null patch writes the file's own bytes: it takes neither --symmetry nor --noise")
+    if not null and ((weights is None and not own) or mapping is None):
+        raise ValueError("a patch needs --mapping with --weights or --own, or --null")
     if not null and mapping.get("version") != MAPPING_VERSION:
         raise ValueError(f"the mapping is of version {mapping.get('version')}, not {MAPPING_VERSION}: run relate "
                          "again")
@@ -1372,11 +1610,21 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
     out.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(out.parent).free < 1.1 * size:
         raise ValueError(f"{out.parent} has not the {1.1 * size / 2**30:.1f} GiB free that a copy of {model} needs")
-    reference = None if null else _reference(weights)
+    reference = None if null or own else _reference(weights)
+    how: dict[str, Any] = {}
     with drafter_section(model) as (section, view, tfl_model):
         if not null and mapping.get("section_sha256") != section["sha256"]:
             raise ValueError("the mapping was made for another file (its drafter section's SHA-256 differs)")
         found = weights_of(view, tfl_model)
+        if own:
+            reference = extract(view, found, mapping["mapping"])
+        if symmetry:
+            reference, how = symmetric(reference, symmetry, seed)
+        if noise:
+            kinds = {w["buffer"]: w["type"] for w in found}
+            four_bit = [x["source"] for m in mapping["mapping"] if kinds.get(m["buffer"]) == "INT4"
+                        for x in m["sources"]]
+            reference = with_noise(reference, four_bit, noise, seed)
         writes, rows = ((_null_plan(view, found), []) if null
                         else _plan(found, mapping, reference, shared, int4, control))
     tmp = out.with_name(out.name + ".tmp")
@@ -1394,7 +1642,9 @@ def patch(model: Path, out: Path, weights: Path | None, mapping: dict[str, Any] 
             handle.write(hashed.encode())
     tmp.replace(out)
     result = _verify(model, out, section, writes, stamp, hashed, rows, null)
-    result.update(int4=None if null else int4, control=control, weights_from=None if null else str(weights))
+    result.update(int4=None if null else int4, control=control, own=own, symmetry=how or None,
+                  noise=float(noise) or None, seed=seed if symmetry or noise else None,
+                  weights_from=None if null else "the file's own drafter" if own else str(weights))
     if not null:
         with drafter_section(out) as (_, view, tfl_model):          # every tensor of a written weight, decoded
             again = {w["buffer"]: w for w in weights_of(view, tfl_model)}
@@ -1468,6 +1718,31 @@ def render_patch(result: dict[str, Any]) -> str:
     if result.get("control"):
         lines.append("- **The control**: the output table is shifted by one token, so every draft is the token "
                      "after the drafter's choice. It is never a drafter to use.")
+    if result.get("own"):
+        lines.append("- **The file's own drafter**, read out by the mapping and written again by this route "
+                     "(docs/e1.md, Section 11.15).")
+    how = result.get("symmetry")
+    if how:
+        parts = []
+        if "stream" in how:
+            parts.append(f"the residual stream's {how['stream']['width']} dimensions permuted "
+                         f"({how['stream']['weights_moved']} weights moved)")
+        if "units" in how:
+            parts.append("the feed-forward units permuted in layers " + ", ".join(how["units"]))
+        if "scale" in how:
+            c = how["scale"]
+            parts.append("scalings that cancel (the stream into layer L times "
+                         + ", ".join(f"{v:g}" for v in c["stream"].values())
+                         + f"; input norms times {c['input_norm']:g}; pre-feed-forward norms times "
+                         f"{c['pre_feedforward_norm']:g}; the final norm times {c['final_norm']:g})")
+        lines.append(f"- **The same function in other numbers** (seed {how['seed']}): " + "; ".join(parts) + ".")
+    if result.get("noise"):
+        lines.append(f"- **Noise**: Gaussian, {result['noise']:g} of each 4-bit weight's size, added before "
+                     f"quantisation (seed {result['seed']}). It is never a drafter to use.")
+    if result.get("own") and result["weights"]:
+        worst = max(result["weights"], key=lambda r: r["quantisation_error"])
+        lines.append(f"- Largest quantisation error against what was to be written: {worst['short']} "
+                     f"{worst['quantisation_error']:.2e}.")
     if result.get("int4"):
         lines.append(f"- 4-bit weights by the rule `{result['int4']}`; 8-bit weights by max-abs, the file's own rule.")
     s = result["sha256_item"]
@@ -1489,6 +1764,116 @@ def render_patch(result: dict[str, Any]) -> str:
                          f"{r['type']} | {r['tensors']} | {r.get('rule') or '--'} | {r['quantisation_error']:.4f} | "
                          f"{other} |")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# The file's own drafter as a directory that Transformers loads (the route read backwards; Section 11.15)
+# ---------------------------------------------------------------------------------------------
+
+def read_safetensors_raw(path: Path) -> tuple[dict[str, Any], dict[str, tuple[str, list[int], bytes]]]:
+    """A safetensors file as it is: its metadata, and per tensor its dtype, its shape and its bytes."""
+    data = Path(path).read_bytes()
+    length = struct.unpack("<Q", data[:8])[0]
+    header = json.loads(data[8:8 + length])
+    base = 8 + length
+    metadata = header.pop("__metadata__", None) or {}
+    return metadata, {name: (meta["dtype"], list(meta["shape"]),
+                             data[base + meta["data_offsets"][0]:base + meta["data_offsets"][1]])
+                      for name, meta in header.items()}
+
+
+def write_safetensors(path: Path, tensors: dict[str, tuple[str, Sequence[int], bytes]],
+                      metadata: dict[str, str] | None = None) -> None:
+    """A safetensors file: an 8-byte little-endian header length, the JSON header padded with spaces to a multiple
+    of 8 bytes, then every tensor's bytes one after the other in the header's order, with no gap."""
+    header: dict[str, Any] = {"__metadata__": dict(metadata)} if metadata else {}
+    offset = 0
+    for name, (dtype, shape, raw) in tensors.items():
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(raw)]}
+        offset += len(raw)
+    text = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    text += b" " * (-len(text) % 8)
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(text)))
+        handle.write(text)
+        for _, _, raw in tensors.values():
+            handle.write(raw)
+
+
+def replace_tensors(tensors: dict[str, tuple[str, list[int], bytes]], state: dict[str, np.ndarray]
+                    ) -> tuple[dict[str, tuple[str, list[int], bytes]], list[str], list[dict[str, Any]]]:
+    """A template's tensors (``read_safetensors_raw``) with every tensor of ``state`` written over its namesake as
+    float32 in the template's shape (a matrix must have it; a vector or scalar only its length); the names
+    replaced, and what was kept. The token table is tied in Transformers and saved under either of ``TABLE_KEYS``:
+    it replaces each of them that the template holds. A tensor of ``state`` that the template lacks is an error."""
+    state = dict(state)
+    if set(TABLE_KEYS) & set(state) and set(TABLE_KEYS) & set(tensors):
+        table = next(state[k] for k in TABLE_KEYS if k in state)
+        for key in TABLE_KEYS:
+            state.pop(key, None)
+            if key in tensors:
+                state[key] = table
+    missing = sorted(k for k in state if k not in tensors)
+    if missing:
+        raise ValueError("the template does not hold " + ", ".join(missing[:6]))
+    out, replaced, kept = dict(tensors), [], []
+    for name, (dtype, shape, _) in tensors.items():
+        if name not in state:
+            kept.append({"name": name, "dtype": dtype, "shape": shape})
+            continue
+        value = np.asarray(state[name])
+        if value.size != int(np.prod(shape or [1])) or (value.ndim == 2 and list(value.shape) != list(shape)):
+            raise ValueError(f"{name}: the file holds shape {list(value.shape)}, the template {shape}")
+        out[name] = ("F32", shape, np.ascontiguousarray(value.reshape(shape), dtype="<f4").tobytes())
+        replaced.append(name)
+    return out, replaced, kept
+
+
+def as_transformers(model: Path, mapping: dict[str, Any], template: Path, out: Path) -> dict[str, Any]:
+    """The route read backwards: the file's own drafter (``extract``) as a directory that Transformers loads.
+    ``template`` is A1's directory: its files are copied, and in its one safetensors file every tensor the mapping
+    places is replaced by the file's values (float32, in the template's shape; the token table under each of its
+    tied names the template holds). Everything else is the template's and is listed: the LiteRT drafter has no
+    centroid layer and no token ordering (11.7), so the directory's clustered choice is not the LiteRT drafter's;
+    its best token over the whole vocabulary is. ``extracted.json`` in the directory says so (``e1_count`` reads
+    it)."""
+    if mapping.get("version") != MAPPING_VERSION:
+        raise ValueError(f"the mapping is of version {mapping.get('version')}, not {MAPPING_VERSION}: run relate "
+                         "again")
+    files = sorted(Path(template).glob("*.safetensors"))
+    if len(files) != 1:
+        raise ValueError(f"{template} holds {len(files)} safetensors files; the template must hold one")
+    with drafter_section(model) as (section, view, tfl_model):
+        if mapping.get("section_sha256") != section["sha256"]:
+            raise ValueError("the mapping was made for another file (its drafter section's SHA-256 differs)")
+        state = extract(view, weights_of(view, tfl_model), mapping["mapping"])
+    metadata, tensors = read_safetensors_raw(files[0])
+    tensors, replaced, kept = replace_tensors(tensors, state)
+    out.mkdir(parents=True, exist_ok=True)
+    for path in sorted(Path(template).iterdir()):
+        if path.is_file() and path.suffix != ".safetensors":
+            shutil.copyfile(path, out / path.name)
+    write_safetensors(out / files[0].name, tensors, metadata)
+    result = {"what": "the LiteRT file's own drafter as a Transformers directory (docs/e1.md, Section 11.15)",
+              "model": str(model), "section_sha256": section["sha256"], "template": str(template),
+              "out": str(out), "replaced": replaced, "kept_from_template": kept,
+              "head": "whole vocabulary", "layer_scalars": {k: float(v.reshape(-1)[0]) for k, v in
+                                                            sorted(state.items()) if k.endswith("layer_scalar")}}
+    (out / "extracted.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def render_extract(result: dict[str, Any]) -> str:
+    kept = result["kept_from_template"]
+    return "\n".join([
+        "# The LiteRT file's own drafter as a Transformers directory (docs/e1.md, Section 11.15)", "",
+        f"`{result['out']}` from `{result['model']}`, on the template `{result['template']}`: "
+        f"{len(result['replaced'])} tensors are the file's (dequantised, float32), {len(kept)} are the template's.",
+        "", "- Kept from the template (the LiteRT drafter does not have them): " + ("; ".join(
+            f"{k['name']} {k['shape']}" for k in kept) or "none") + ".",
+        "- Its layer scalars: " + ", ".join(f"{v:.6g}" for v in result["layer_scalars"].values()) + ".",
+        "- Its clustered choice uses the template's centroid layer and is not the LiteRT drafter's; its best token "
+        "over the whole vocabulary is what the LiteRT graph drafts."])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1594,9 +1979,12 @@ def _verdict(low: float, high: float, above: str, below: str) -> str:
     return "not resolved (the interval holds 1)"
 
 
+S1_BAND = (0.90, 1.10)             # S1 of Section 11.15: where s(the same function) / s(Google's file) must lie
+
+
 def read_engine(runs: dict[str, Path], reference: str = "google", control: str = "control",
-                compare_pair: tuple[str, str] = ("a2", "a1"), resamples: int = 10_000, seed: int = 0
-                ) -> dict[str, Any]:
+                compare_pair: tuple[str, str] = ("a2", "a1"), resamples: int = 10_000, seed: int = 0,
+                same: Sequence[str] = ("sym",)) -> dict[str, Any]:
     """The engine test's rules E1 to E4 (docs/e1.md, Section 11.14) over runs of ``e1_litert.py`` with the modes
     ``off`` and ``on``, one per file (``reference``: Google's file; ``control``: the copy whose drafts are wrong;
     the other tags: copies that hold a drafter). Every rate is the runtime's decode rate, summed over the prompts
@@ -1610,7 +1998,11 @@ def read_engine(runs: dict[str, Path], reference: str = "google", control: str =
       not, E3 and E4 are not read.
     - E3 (the reading): s(a2) / s(a1), clearly above 1, clearly below, or not resolved.
     - E4 (described): tokens per round of a file, s(file) / s(control), which holds if a round costs the same
-      whatever it accepts and the control accepts nothing; and s(copy) / s(reference)."""
+      whatever it accepts and the control accepts nothing; and s(copy) / s(reference).
+    - S1 (Section 11.15; the tags in ``same`` and those that begin with one of them and a hyphen, ``sym`` and
+      ``sym-units``: copies that hold the reference's own drafter written again by the route as the same function
+      in other numbers): s(copy) / s(reference). The interval inside ``S1_BAND``: the
+      route keeps the drafter. The interval below the band: it does not. Otherwise: not resolved."""
     from chat_vpa.e0_report import paired_bootstrap
 
     loaded = {tag: _engine_run(Path(path)) for tag, path in runs.items()}
@@ -1661,7 +2053,19 @@ def read_engine(runs: dict[str, Path], reference: str = "google", control: str =
     ratio(*compare_pair, f"{compare_pair[0]}'s copy pays over {compare_pair[1]}'s clearly",
           f"{compare_pair[0]}'s copy costs against {compare_pair[1]}'s clearly", "E3")
     for tag in usable:
-        if tag not in (reference, control):
+        if any(tag == x or tag.startswith(x + "-") for x in same) and tag not in (reference, control):
+            ci = interval(columns(tag) + columns(reference), _ratio_of_rate_ratios)
+            if ci["low"] >= S1_BAND[0] and ci["high"] <= S1_BAND[1]:
+                reading = (f"inside [{S1_BAND[0]:.2f}, {S1_BAND[1]:.2f}]: the route keeps Google's drafter (what "
+                           "it reads and writes, the engine runs as the same function)")
+            elif ci["high"] < S1_BAND[0]:
+                reading = (f"below {S1_BAND[0]:.2f}: the route does NOT keep Google's drafter: a role, a layout, a "
+                           "convention or a scale is not what the mapping says")
+            else:
+                reading = f"not resolved (the interval is not inside [{S1_BAND[0]:.2f}, {S1_BAND[1]:.2f}])"
+            out["ratios"].append({"rule": "S1", "numerator": tag, "denominator": reference, "ratio": ci,
+                                  "reading": reading})
+        elif tag not in (reference, control):
             ratio(tag, reference, f"{tag}'s copy is clearly faster than Google's drafter",
                   f"{tag}'s copy is clearly slower than Google's drafter", "E4")
     if control in usable:
@@ -1747,7 +2151,19 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--control", action="store_true",
                    help="shift the output table by one token: a drafter whose drafts are wrong (the engine's control)")
     w.add_argument("--null", action="store_true", help="write the file's own integers and scales back")
+    w.add_argument("--own", action="store_true",
+                   help="write the file's own drafter, read out by the mapping (Section 11.15), instead of --weights'")
+    w.add_argument("--symmetry", nargs="+", choices=SYMMETRIES, default=[],
+                   help="write the drafter after these exact symmetries: the same function in other numbers")
+    w.add_argument("--noise", type=float, default=0.0,
+                   help="Gaussian noise of this relative size on every 4-bit weight, before quantisation")
+    w.add_argument("--seed", type=int, default=0, help="of --symmetry's permutations and of --noise")
     w.add_argument("--out", type=Path, required=True, help="the new .litertlm file (its report beside it)")
+    x = sub.add_parser("extract")
+    x.add_argument("--model", type=Path, required=True)
+    x.add_argument("--mapping", type=Path, required=True, help="relate's mapping.json")
+    x.add_argument("--template", type=Path, required=True, help="A1's directory: its config, and what the file lacks")
+    x.add_argument("--out", type=Path, required=True, help="the new drafter directory (its report in it)")
     e = sub.add_parser("read-engine")
     e.add_argument("--run", action="append", required=True, metavar="TAG=DIR",
                    help="a run of e1_litert.py with the modes off and on (google=..., a1=..., a2=..., control=...)")
@@ -1777,9 +2193,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "patch":
             mapping = json.loads(args.mapping.read_text(encoding="utf-8")) if args.mapping else None
             result = patch(args.model, args.out, args.weights, mapping, args.null, args.shared, args.int4,
-                           args.control)
+                           args.control, args.own, args.symmetry, args.noise, args.seed)
             name, text = "patch", render_patch(result)
             args.out = args.out.parent
+        elif args.command == "extract":
+            mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
+            result, name = as_transformers(args.model, mapping, args.template, args.out), "extract"
+            text = render_extract(result)
         elif args.command == "read-engine":
             runs = dict(item.split("=", 1) for item in args.run)
             result, name = read_engine({tag: Path(path) for tag, path in runs.items()}), "engine"

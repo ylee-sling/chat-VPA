@@ -30,6 +30,21 @@
 #                                        reading by the rules E1 to E4 of Section 11.14; about an hour. Its speeds
 #                                        need a machine with nothing else running: it refuses to start beside a GPU job
 #   bash scripts/ncp/e1_p3.sh show-route   the route's reports        bash scripts/ncp/e1_p3.sh show-engine  the engine's
+#   bash scripts/ncp/e1_p3.sh selftest   the diagnosis of 30 November 2026 (docs/e1.md, Section 11.15), its files: relate
+#                                        once more (the input projection by half of its input; the mapping must be the
+#                                        route's), then Google's own drafter read out by the mapping and written back
+#                                        by the route into two copies: OUT/sym (the same function in other numbers:
+#                                        the stream and the feed-forward units permuted, scalings that cancel) and
+#                                        OUT/noise (Gaussian noise of NOISE [0.19] of each 4-bit weight's size, the
+#                                        largest error of the copies' 4-bit weights); and OUT/litert-drafter, the same
+#                                        drafter as a directory that Transformers loads (for e1_step1.sh count-litert).
+#                                        CPU and disk; minutes; 2.4 GB per copy. Then:
+#                                        ENGINE_TAGS="sym noise" bash scripts/ncp/e1_p3.sh engine (rule S1), or
+#                                        bash scripts/ncp/e1_diagnose.sh, which runs all of it in order
+#   bash scripts/ncp/e1_p3.sh show-selftest   its reports
+#                                        SYMMETRY ["stream units scale"]: fewer of them write OUT/sym-<names> instead
+#                                        (SYMMETRY=units: OUT/sym-units), to find which one a failed S1 is about;
+#                                        then ENGINE_TAGS="sym-units" bash scripts/ncp/e1_p3.sh engine
 #
 # Both run in LiteRT-LM's environment (runs/assets/venvs/litert), whose litert-lm 0.20.0 brings litert-lm-builder
 # 0.20.0 with it: nothing is installed. Variables (defaults in brackets): OUT [runs/e1-p3]   ASSETS [runs/assets]
@@ -43,7 +58,7 @@
 # ROUTE_ROLES: a JSON file of matrix names for relate if the file's are not Google's (chat_vpa/e1_p3_route.py)
 # A part that has finished is skipped (its .done marker). Never shuts the server down.
 set -euo pipefail
-PASS_VARS="OUT ASSETS A2 ENGINE_BACKENDS ENGINE_PROMPTS ENGINE_TAGS THREADS MAX_NEW SHARED INT4 ROUTE_ROLES"
+PASS_VARS="OUT ASSETS A2 ENGINE_BACKENDS ENGINE_PROMPTS ENGINE_TAGS THREADS MAX_NEW SHARED INT4 ROUTE_ROLES NOISE SYMMETRY"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -61,6 +76,11 @@ MAX_NEW="${MAX_NEW:-256}"
 SHARED="${SHARED:-mean}"
 INT4="${INT4:-mse}"
 ENGINE_TAGS="${ENGINE_TAGS:-google a1 a2 control}"
+NOISE="${NOISE:-0.19}"
+SYMMETRY="${SYMMETRY:-stream units scale}"
+# The copy of all three symmetries is "sym"; a copy of fewer (to find which one a failed S1 is about) is named by them.
+SYM_TAG="sym"
+if [[ "$SYMMETRY" != "stream units scale" ]]; then SYM_TAG="sym-${SYMMETRY// /-}"; fi
 PROMPTS="$ASSETS/prompts/dev.jsonl"
 NAME="$(basename "$LITERT_MODEL")"
 # What the route writes changes with its version: 2 places the layer scalars and has the 4-bit rule and the control.
@@ -155,6 +175,65 @@ route() {
   log "route (a) finished: bash scripts/ncp/e1_p3.sh show-route"
 }
 
+# own_copy <tag> <patch arguments...>: Google's own drafter, read out by the mapping, written into OUT/<tag>/.
+own_copy() {
+  local tag="$1"; shift
+  local backend
+  if [[ ! -f "$OUT/route/$tag.v$ROUTE_VERSION.done" ]]; then
+    for backend in $ENGINE_BACKENDS; do                 # runs on an older copy of this name are not this copy's
+      rm -rf "$OUT/engine/$tag-$backend" "$OUT/engine/read-$backend"
+    done
+  fi
+  route_step "$tag" patch --model "$LITERT_MODEL" --mapping "$OUT/route/relate/mapping.json" --own \
+    --shared refuse --int4 mse "$@" --out "$OUT/$tag/$NAME"
+}
+
+selftest() {
+  ready
+  [[ -f "$OUT/route/relate.v$ROUTE_VERSION.done" && -f "$OUT/route/relate/mapping.json" ]] \
+    || die "the route has not run (bash scripts/ncp/e1_p3.sh route): the self-test uses its mapping"
+  local roles=()
+  if [[ -n "${ROUTE_ROLES:-}" ]]; then roles=(--roles "$ROUTE_ROLES"); fi
+  route_step relate-again relate --model "$LITERT_MODEL" --assistant "$DRAFTER" "${roles[@]}" \
+    --out "$OUT/route/relate-again"
+  foreign "$LITERT_PY" -I - "$OUT/route/relate/mapping.json" "$OUT/route/relate-again/mapping.json" <<'PYEOF' \
+    || die "relate gives another mapping than the route's copies were written with: bash scripts/ncp/e1_p3.sh route"
+import json, sys
+a, b = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:3])
+sys.exit(0 if (a["mapping"], a["required"], a["section_sha256"]) == (b["mapping"], b["required"], b["section_sha256"])
+         else 1)
+PYEOF
+  # shellcheck disable=SC2086
+  own_copy "$SYM_TAG" --symmetry $SYMMETRY
+  own_copy noise --noise "$NOISE"
+  route_step litert-drafter extract --model "$LITERT_MODEL" --mapping "$OUT/route/relate/mapping.json" \
+    --template "$DRAFTER" --out "$OUT/litert-drafter"
+  log "the self-test's files are written: bash scripts/ncp/e1_p3.sh show-selftest"
+}
+
+show_selftest() {
+  local name report
+  if [[ -f "$OUT/route/relate-again/relate.md" ]]; then
+    grep -m 1 "by half of its input" "$OUT/route/relate-again/relate.md" || echo "relate: no input projection placed"
+    echo
+  else
+    echo "relate (by half of the input): not run"
+  fi
+  for name in "$SYM_TAG" noise; do
+    report="$OUT/$name/patch.md"
+    if [[ -f "$report" && -f "$OUT/route/$name.v$ROUTE_VERSION.done" ]]; then
+      # The table of every weight is long: its head, and the weights whose quantisation error is not 0.0000.
+      sed -n '1,/^| weight /p' "$report"
+      awk -F'|' '/^\| weight /{t=1; next} t && $9 + 0 > 0.00005' "$report" | head -n 60
+      echo
+    else
+      echo "patch $name: not run"
+    fi
+  done
+  if [[ -f "$OUT/litert-drafter/extract.md" ]]; then cat "$OUT/litert-drafter/extract.md"; echo
+  else echo "extract: not run"; fi
+}
+
 engine() {
   ready
   check_gpu_free                                       # the speeds need an otherwise idle machine
@@ -240,10 +319,12 @@ case "$ACTION" in
   engine)      engine ;;
   show-route)  show_route ;;
   show-engine) show_engine ;;
+  selftest)      selftest ;;
+  show-selftest) show_selftest ;;
   all)     ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER"; part repack --model "$LITERT_MODEL"
            log "P3 finished: bash scripts/ncp/e1_p3.sh show" ;;
   inspect) ready; part inspect --model "$LITERT_MODEL" --assistant "$DRAFTER" ;;
   repack)  ready; part repack --model "$LITERT_MODEL" ;;
   show)    show ;;
-  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine]" ;;
+  *)       die "usage: e1_p3.sh [all|inspect|repack|show|route|engine|show-route|show-engine|selftest|show-selftest]" ;;
 esac

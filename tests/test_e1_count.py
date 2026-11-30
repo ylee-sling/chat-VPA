@@ -147,12 +147,14 @@ def _walk(hits_at, length, positions):
 
 def _reference_hits(tiny, ids, start, drafter_dir, saved=None):  # noqa: F811
     """Per drafted position q = start .. len(ids) - 2, whether each draft equals the continuation, the drafts made by
-    Transformers' own calls of the drafter (its clustered logits' argmax): unrolled on the accepted path up to 8
-    depths, or one call per slot of a realiser."""
+    Transformers' own calls of the drafter: unrolled on the accepted path up to 8 depths, or one call per slot of a
+    realiser. Twice: with the draft its clustered logits' argmax, and with the draft the best token over the whole
+    vocabulary (the drafter's final state against every row of its token table, one product)."""
     target = transformers.Gemma4ForConditionalGeneration.from_pretrained(tiny / "model", dtype=torch.float32).eval()
     drafter = transformers.Gemma4AssistantForCausalLM.from_pretrained(drafter_dir, dtype=torch.float32).eval()
     embed = target.get_input_embeddings()
-    out = []
+    table = drafter.lm_head.weight.detach()
+    out, whole = [], []
     for q in range(start, len(ids) - 1):
         if saved is None:
             def inputs_of(k, previous, q=q):
@@ -160,10 +162,11 @@ def _reference_hits(tiny, ids, start, drafter_dir, saved=None):  # noqa: F811
                     return None
                 return torch.cat([embed(torch.tensor([[ids[q + k - 1]]])), previous], dim=-1)
 
-            _, _, logits = _reference_calls(target, drafter, ids, q, inputs_of)
+            inner, _, logits = _reference_calls(target, drafter, ids, q, inputs_of)
             out.append([int(logit.argmax()) == ids[q + k + 1] for k, logit in enumerate(logits)])
+            whole.append([int((table @ state).argmax()) == ids[q + k + 1] for k, state in enumerate(inner)])
         else:
-            row = []
+            row, whole_row = [], []
             for j in range(saved["slots"]):
                 if q + j + 1 > len(ids) - 1:
                     break
@@ -174,18 +177,24 @@ def _reference_hits(tiny, ids, start, drafter_dir, saved=None):  # noqa: F811
                     slot = (saved["code"] + saved["depth"][j]).view(1, 1, -1)
                     return torch.cat([embed(torch.tensor([[ids[q]]])) + slot, previous], dim=-1)
 
-                _, _, logits = _reference_calls(target, drafter, ids, q, one)
+                inner, _, logits = _reference_calls(target, drafter, ids, q, one)
                 row.append(int(logits[0].argmax()) == ids[q + j + 1])
+                whole_row.append(int((table @ inner[0]).argmax()) == ids[q + j + 1])
             out.append(row)
-    return out
+            whole.append(whole_row)
+    return out, whole
 
 
 def test_counts_are_a_walk_of_transformers_own_drafts(tiny, built, realiser, tmp_path):  # noqa: F811
     table = built
     out = tmp_path / "count"
+    # A drafter read out of a LiteRT file (11.15) is a directory with an extracted.json: here, A1's own files.
+    read_out = tmp_path / "read-out"
+    shutil.copytree(tiny / "a1", read_out)
+    (read_out / "extracted.json").write_text("{}")
     assert ec.main(["--model", str(tiny / "model"), "--table", str(table), "--prompts", str(tiny / "prompts.jsonl"),
-                    "--drafter", f"a1={tiny / 'a1'}", "--drafter", f"a3={realiser}", "--batch-size", "2",
-                    "--device", "cpu", "--out", str(out)]) == 0
+                    "--drafter", f"a1={tiny / 'a1'}", "--drafter", f"a3={realiser}", "--drafter", f"lt={read_out}",
+                    "--batch-size", "2", "--device", "cpu", "--out", str(out)]) == 0
     result = json.loads((out / "count.json").read_text())
     tokenizer = transformers.AutoTokenizer.from_pretrained(tiny / "model")
     samples = [json.loads(line) for line in open(table / "samples.jsonl", encoding="utf-8")]
@@ -197,27 +206,56 @@ def test_counts_are_a_walk_of_transformers_own_drafts(tiny, built, realiser, tmp
     for label, path, kept in (("a1", tiny / "a1", None), ("a3", realiser, saved)):
         c = result["drafters"][label]
         assert c["kind"] == ("one pass" if kept else "sequential") and c["depths"] == (3 if kept else 8)
+        w = c["whole_vocabulary"]
         walked = {g: [0, 0] for g in (2, 4, 6, 8) if g <= c["depths"]}
+        walked_whole = {g: [0, 0] for g in walked}
         reached = [[0, 0] for _ in range(c["depths"])]
+        differ, scored, hit_whole = 0, [0] * c["depths"], [0] * c["depths"]
         for p, s in enumerate(ar):
             ids = chat_ids(tokenizer, prompts[s["id"]]) + s["tokens"]
             start = len(ids) - len(s["tokens"])
-            hits = _reference_hits(tiny, ids, start, path, kept)
+            hits, whole = _reference_hits(tiny, ids, start, path, kept)
+            differ += sum(a != b for x, y in zip(hits, whole, strict=True) for a, b in zip(x, y, strict=True))
             for g in walked:
                 cycles = _walk(lambda i, hits=hits: hits[i], g, len(hits))
                 assert c["per_prompt"][str(g)][p] == [cycles, len(hits)], (label, g, s["id"])
                 walked[g][0] += cycles
                 walked[g][1] += len(hits)
+                cycles = _walk(lambda i, whole=whole: whole[i], g, len(whole))
+                assert w["per_prompt"][str(g)][p] == [cycles, len(whole)], (label, g, s["id"], "whole vocabulary")
+                walked_whole[g][0] += cycles
+                walked_whole[g][1] += len(whole)
             for row in hits:
                 for k in range(len(row)):
                     if all(row[:k]):
                         reached[k][0] += 1
                         reached[k][1] += row[k]
+            for row in whole:
+                for k, hit in enumerate(row):
+                    scored[k] += 1
+                    hit_whole[k] += hit
         for g, (cycles, tokens) in walked.items():
             assert c["tokens_per_cycle"][str(g)] == pytest.approx(tokens / cycles)
+            assert w["tokens_per_cycle"][str(g)] == pytest.approx(walked_whole[g][1] / walked_whole[g][0])
         assert c["profile"] == [pytest.approx(a / n) if n else None for n, a in reached]
-        # Not a trivial count: drafts are accepted, several at a time (the continuations were built so).
-        assert c["tokens_per_cycle"]["2"] > 1.2 and reached[1][1] > 0
+        assert w["hit"] == [pytest.approx(h / n) if n else None for h, n in zip(hit_whole, scored, strict=True)]
+        # Not a trivial count: drafts are accepted, several at a time (the continuations were built so), and the
+        # two choices are not the same drafts.
+        assert c["tokens_per_cycle"]["2"] > 1.2 and reached[1][1] > 0 and differ > 0
+        assert c["clustered_is_its_own"]
+    # The directory read out of a LiteRT file holds A1's weights here: its whole-vocabulary counts are A1's, and its
+    # clustered ones (the template's centroid layer) are reported nowhere and compared with nothing.
+    lt = result["drafters"]["lt"]
+    assert not lt["clustered_is_its_own"]
+    assert lt["whole_vocabulary"] == result["drafters"]["a1"]["whole_vocabulary"]
+    report = (out / "count.md").read_text()
+    assert "| lt | sequential, 8 depths | -- | -- | -- | -- | -- (its centroid layer is the template's" in report
+    whole = {(x["later"], x["earlier"], x["g"]): x for x in result["comparisons_whole_vocabulary"]}
+    assert set(whole) == {("a3", "a1", 2), ("lt", "a3", 2)} | {("lt", "a1", g) for g in (2, 4, 6, 8)}
+    assert all(whole["lt", "a1", g]["difference"]["point"] == 0 for g in (2, 4, 6, 8))
+    a3w, a1w = (result["drafters"][k]["whole_vocabulary"]["per_prompt"]["2"] for k in ("a3", "a1"))
+    assert whole["a3", "a1", 2]["difference"]["point"] == pytest.approx(
+        sum(t for _, t in a3w) / sum(c for c, _ in a3w) - sum(t for _, t in a1w) / sum(c for c, _ in a1w))
     # a3 minus a1 at the lengths both have (2 only: three slots), from the per-prompt counts by hand.
     (x,) = result["comparisons"]
     assert (x["later"], x["earlier"], x["g"]) == ("a3", "a1", 2)

@@ -19,7 +19,10 @@ cycle that starts at q (``e1_train.visibility``: the accepted prefix's keys, the
 ``a1-4-clean`` and ``a2-4-clean``): Google's drafter and A2 unrolled on the accepted path over up to 8 depths
 (``e1_train.a2_hidden``), an A3 realiser (a ``realiser.pt`` beside its drafter, ``e1_train.load_realiser``) in one
 call over its slots. A draft is the drafter's greedy choice, the best token among its top clusters, as it drafts at
-inference. A cycle at q accepts the leading drafts among its first G that equal the continuation and adds the next
+inference; the same counts are made a second time with each draft the best token over the whole vocabulary, which
+is what the LiteRT drafter's graph drafts (Section 11.7). A drafter directory with an ``extracted.json`` (a LiteRT
+drafter read into Transformers, ``e1_p3_route.as_transformers``; Section 11.15) has the template's centroid layer,
+not one of its own: only its whole-vocabulary counts are reported. A cycle at q accepts the leading drafts among its first G that equal the continuation and adds the next
 token; the first token after the prompt comes from the prefill (``e1_train.tokens_per_cycle``). Under greedy
 verification this is what decoding with those keys yields, up to where the one teacher-forced pass and the decode
 loop's passes round differently.
@@ -113,8 +116,8 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
     size = batch_size
     while True:
         try:
-            hits, _, sums = choice_hits(target, drafter, module, count, examples, size, pad_id, device, vocab_chunk,
-                                        clusters)
+            hits, overall, sums = choice_hits(target, drafter, module, count, examples, size, pad_id, device,
+                                              vocab_chunk, clusters)
             break
         except Exception as error:                              # noqa: BLE001 - only out-of-memory is retried
             if not _is_out_of_memory(error) or size == 1:
@@ -123,14 +126,22 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         size = max(1, size // 2)
-    per_prompt = {g: [tokens_per_cycle(h, g) for h in hits] for g in lengths if g <= count}
     source = getattr(module, "source", "one vector") if module is not None else None
+
+    def counted(which: Sequence[Sequence[Sequence[bool]]], name: str) -> dict[str, Any]:
+        per_prompt = {g: [tokens_per_cycle(h, g) for h in which] for g in lengths if g <= count}
+        return {"per_prompt": {str(g): [list(x) for x in v] for g, v in per_prompt.items()},
+                "tokens_per_cycle": {str(g): sum(t for _, t in v) / sum(c for c, _ in v)
+                                     for g, v in per_prompt.items()},
+                "hit": [sums[name][k] / sums["n"][k] if sums["n"][k] else None for k in range(count)],
+                "profile": acceptance_profile(which, count)}
+
     out = {"path": str(path), "kind": "one pass" if module is not None else "sequential", "depths": count,
            "slot_input": None if module is None else module.slot_input, "code": source, "batch_size": size,
-           "per_prompt": {str(g): [list(x) for x in v] for g, v in per_prompt.items()},
-           "tokens_per_cycle": {str(g): sum(t for _, t in v) / sum(c for c, _ in v) for g, v in per_prompt.items()},
-           "hit": [sums["clustered"][k] / sums["n"][k] if sums["n"][k] else None for k in range(count)],
-           "profile": acceptance_profile(hits, count)}
+           **counted(hits, "clustered"), "whole_vocabulary": counted(overall, "overall"),
+           # A LiteRT drafter read into Transformers (e1_p3_route.as_transformers) has the template's centroid
+           # layer, not one of its own: only its choice over the whole vocabulary is its own.
+           "clustered_is_its_own": not (Path(path) / "extracted.json").exists()}
     del drafter, module
     gc.collect()
     return out
@@ -140,12 +151,19 @@ def _difference(a: Any, b: Any, c: Any, d: Any) -> Any:
     return a / b - c / d
 
 
-def compare(counts: dict[str, dict[str, Any]], resamples: int = 10_000, seed: int = 0) -> list[dict[str, Any]]:
+def compare(counts: dict[str, dict[str, Any]], resamples: int = 10_000, seed: int = 0,
+            whole_vocabulary: bool = False) -> list[dict[str, Any]]:
     """Every later drafter against every earlier one, at each G both have: tokens per cycle, later minus earlier,
-    with its paired bootstrap over prompts."""
+    with its paired bootstrap over prompts. The drafts are each drafter's clustered choice (a drafter whose
+    centroid layer is not its own is left out), or with ``whole_vocabulary`` its best token over the whole
+    vocabulary."""
     from chat_vpa.e0_report import paired_bootstrap
     from chat_vpa.e1_readings import verdict
 
+    if whole_vocabulary:
+        counts = {label: c["whole_vocabulary"] for label, c in counts.items() if "whole_vocabulary" in c}
+    else:
+        counts = {label: c for label, c in counts.items() if c.get("clustered_is_its_own", True)}
     labels = list(counts)
     out = []
     for j, later in enumerate(labels):
@@ -216,14 +234,39 @@ def render(result: dict[str, Any]) -> str:
                 "one vector": "one learned vector"}.get(c.get("code") or "", "")
         kind = (f"one pass, {c['depths']} slots ({c['slot_input']}; {code})" if c["kind"] == "one pass"
                 else f"sequential, {c['depths']} depths")
+        if not c.get("clustered_is_its_own", True):
+            lines.append(f"| {label} | {kind} | " + " | ".join("--" for _ in lengths)
+                         + " | -- (its centroid layer is the template's, not its own: see the next table) |")
+            continue
         cells = " | ".join(f"{c['tokens_per_cycle'][str(g)]:.3f}" if str(g) in c["tokens_per_cycle"] else "--"
                            for g in lengths)
         hits = ", ".join("--" if h is None else f"{h:.3f}" for h in c["hit"])
         lines.append(f"| {label} | {kind} | {cells} | {hits} |")
     lines.append("")
     for label, c in counts.items():
-        profile = ", ".join("--" if p is None else f"{p:.3f}" for p in c["profile"])
-        lines.append(f"- {label}: acceptance profile (depth k's hits where every depth below it hit): {profile}")
+        if c.get("clustered_is_its_own", True):
+            profile = ", ".join("--" if p is None else f"{p:.3f}" for p in c["profile"])
+            lines.append(f"- {label}: acceptance profile (depth k's hits where every depth below it hit): {profile}")
+    if any("whole_vocabulary" in c for c in counts.values()):
+        lines += ["", "The same counts with each draft the drafter's best token over the whole vocabulary, which is "
+                  "what the LiteRT drafter's graph drafts (Section 11.7), not the best among its top clusters:", "",
+                  "| drafter | " + " | ".join(f"G = {g}" for g in lengths) + " | hit rate by depth | acceptance "
+                  "profile |", "|---|" + "---|" * len(lengths) + "---|---|"]
+        for label, c in counts.items():
+            w = c.get("whole_vocabulary")
+            if w is None:
+                continue
+            cells = " | ".join(f"{w['tokens_per_cycle'][str(g)]:.3f}" if str(g) in w["tokens_per_cycle"] else "--"
+                               for g in lengths)
+            hits = ", ".join("--" if h is None else f"{h:.3f}" for h in w["hit"])
+            profile = ", ".join("--" if x is None else f"{x:.3f}" for x in w["profile"])
+            lines.append(f"| {label} | {cells} | {hits} | {profile} |")
+    if result.get("comparisons_whole_vocabulary"):
+        lines += ["", "| later - earlier (whole vocabulary) | G | tokens per cycle | which way |", "|---|---|---|---|"]
+        for x in result["comparisons_whole_vocabulary"]:
+            d = x["difference"]
+            lines.append(f"| {x['later']} - {x['earlier']} | {x['g']} | {d['point']:+.3f} [{d['low']:+.3f}, "
+                         f"{d['high']:+.3f}] | {x['reading']} |")
     if result["comparisons"]:
         lines += ["", "| later - earlier | G | tokens per cycle | which way |", "|---|---|---|---|"]
         for x in result["comparisons"]:
@@ -314,7 +357,8 @@ def main(argv: list[str] | None = None) -> int:
               "prompts_file": str(args.prompts), "prompts_sha256": file_sha256(args.prompts),
               "model": str(args.model), "environment": environment(device, dtype), "prompts": len(examples),
               "dropped": dropped, "tokens": sum(len(e["ids"]) - e["start"] - 1 for e in examples),
-              "drafters": counts, "comparisons": compare(counts), "measured_beside": beside}
+              "drafters": counts, "comparisons": compare(counts),
+              "comparisons_whole_vocabulary": compare(counts, whole_vocabulary=True), "measured_beside": beside}
     if args.gate:
         oracle, _, control = args.gate.partition(":")
         bar = None

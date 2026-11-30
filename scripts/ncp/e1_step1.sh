@@ -35,6 +35,12 @@
 #                                         A3 (Section 11.13), in tmux (session e1-a3p): its predictor trained on
 #                                         A3-oracle's frozen realiser and codebook, the counts, its float32 table and
 #                                         readings; it refuses to start unless the oracle gate let A3 be trained
+#   bash scripts/ncp/e1_step1.sh count-litert
+#                                         the diagnosis of 30 November 2026 (Section 11.15), in tmux (session
+#                                         e1-count): A1, A2 and the LiteRT drafter read into Transformers
+#                                         (bash scripts/ncp/e1_p3.sh selftest writes it), counted along the float32
+#                                         table's continuations with each draft the best token over the whole
+#                                         vocabulary; minutes of the GPU (show-litert: its report)
 #
 # A2's parts, each skipped once done, so the command can be given again after a failure:
 #   rollouts  chat_vpa/e1_rollouts.py: the training prompts 0 to 99,999 (resuming after the timing run's first
@@ -80,10 +86,10 @@
 #   MAIN_ARMS ["ar a1:2 a2:2 a1:4 a2:4 a1:4:clean a2:4:clean a1:6 a2:6 a1:8 a2:8"]   CPU_PROMPTS [20]
 #   CPU_MAX_NEW [128]   CPU_ARMS ["ar a1:2 a2:2 a1:4 a2:4"]   VLLM_LENGTHS ["2 4 6 8"]   VLLM_TIMEOUT [7200]
 #   EXTRA_DECODE [], EXTRA_VLLM [] (dry runs)   A3_PARTS ["breakeven train count"]   STEP0 [runs/e1-step0]
-#   EXTRA_COUNT [] (dry runs)
+#   EXTRA_COUNT [] (dry runs)   P3 [runs/e1-p3] (count-litert: where e1_p3.sh selftest wrote the LiteRT drafter)
 # A part that has finished is skipped. Never shuts the server down. Do not git pull while it runs.
 set -euo pipefail
-PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION"
+PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -118,6 +124,7 @@ case "$ACTION" in
   a3-measure|run-a3-measure) SESSION="${SESSION:-e1-a3m}" ;;
   a3-oracle|run-a3-oracle)   SESSION="${SESSION:-e1-a3o}" ;;
   a3-predict|run-a3-predict) SESSION="${SESSION:-e1-a3p}" ;;
+  count-litert|run-count-litert) SESSION="${SESSION:-e1-count}" ;;
   *)                 SESSION="${SESSION:-e1-timing}" ;;
 esac
 IT_MODEL="$ASSETS/models/gemma-4-E2B-it"
@@ -131,6 +138,7 @@ A3="$OUT/a3-0"
 A3O="$OUT/a3-oracle"
 A3P="$OUT/a3"
 MEASURE="$OUT/measure"
+P3="$(runs_dir "${P3:-runs/e1-p3}")"
 VLLM_PY="$ASSETS/venvs/vllm/bin/python"
 
 timing_runs() {
@@ -467,6 +475,28 @@ count_a3() {
     --out "$OUT/count/a3-0" "${device[@]}" $EXTRA_COUNT
 }
 
+# The LiteRT drafter read into Transformers (e1_p3.sh selftest; docs/e1.md, Section 11.15), counted beside A1 and
+# A2 along the float32 table's continuations: each drafter's best token over the whole vocabulary is what is read.
+count_litert() {
+  check_python
+  check_gpu_free
+  [[ -f "$P3/litert-drafter/extracted.json" ]] \
+    || die "the LiteRT drafter is not read out ($P3/litert-drafter): bash scripts/ncp/e1_p3.sh selftest"
+  [[ -f "$MEASURE/l4-fp32/summary.json" && -f "$A2/final/config.json" ]] \
+    || die "the float32 table or A2 is missing: bash scripts/ncp/e1_step1.sh show-a2"
+  local device=()
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  # shellcheck disable=SC2086
+  step "$OUT/count/litert" hard "$PY" -m chat_vpa.e1_count --model "$IT_MODEL" --table "$MEASURE/l4-fp32" \
+    --prompts "$PROMPTS" --drafter "a1=$DRAFTER" --drafter "a2=$A2/final" --drafter "litert=$P3/litert-drafter" \
+    --lengths 2 3 4 6 8 --out "$OUT/count/litert" "${device[@]}" $EXTRA_COUNT
+}
+
+show_litert() {
+  if [[ -f "$OUT/count/litert/count.md" ]]; then cat "$OUT/count/litert/count.md"
+  else echo "count-litert: not run"; fi
+}
+
 a3_runs() {
   local variant="${1:-}"
   [[ "$variant" == add || "$variant" == replace ]] \
@@ -649,5 +679,8 @@ case "$ACTION" in
   run-a3-oracle)  a3_oracle_runs; show_a3 ;;
   a3-predict)     start_tmux "$SESSION" "$OUT/a3-predict.log" "bash scripts/ncp/e1_step1.sh run-a3-predict" ;;
   run-a3-predict) a3_predict_runs; show_a3 ;;
-  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict]" ;;
+  count-litert)     start_tmux "$SESSION" "$OUT/count-litert.log" "bash scripts/ncp/e1_step1.sh run-count-litert" ;;
+  run-count-litert) count_litert; show_litert ;;
+  show-litert)      show_litert ;;
+  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert]" ;;
 esac
