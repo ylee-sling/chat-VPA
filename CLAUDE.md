@@ -151,8 +151,10 @@ ruff check .                            # must pass
 9. **Commit trailers** (the author's request of 23 November 2026). Every commit message ends with one block of
    trailers, with no blank line inside it (git and GitHub read only the last paragraph as trailers): first
    `Co-authored-by: Yeonseok Lee <ylee@sling.ai.kr>`, then the attribution lines that the session's instructions
-   give. The commits up to `2076e2d` on `main` and `cfb51e7` on `e0` lack the first line; they are not rewritten
-   or force-pushed unless the author asks.
+   give. The commits up to `2076e2d` on `main` and `cfb51e7` on `e0` lack the first line, and `c2e419c` on `e0`
+   has its block without the blank line before it, so git does not read it as trailers (check with
+   `git log -1 --format=%B | git interpret-trailers --parse` before pushing); they are not rewritten or
+   force-pushed unless the author asks.
 
 ## Rules of the code (text-VPA's Stage 0 rules, for E0)
 
