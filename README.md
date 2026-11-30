@@ -84,11 +84,11 @@ same drafter given the true block's code, accepts fewer tokens than A3-0, so by 
 trained. B1, E0's Block-DFM as a drafter the model verifies, which Step 0's bridge admitted (E0's checkpoints,
 unchanged, yield 2.6 tokens per backbone pass on MBPP code), is built and runs after that count by the author's
 decision of 30 November: trained as registered and counted first, timed only if the count reaches 2.3 tokens per
-cycle. The protocol run on IFEval, as a workload and a check of exactness, is drafted for the author
-(`docs/e1.md`, Section 12). Before any product claim the LiteRT-LM measurement runs on a physical laptop. Step 0
-itself (`bash scripts/ncp/e1_setup.sh`, then `bash scripts/ncp/e1_step0.sh`) measured the model alone and with
-Google's drafter in PyTorch, LiteRT-LM and vLLM, the ceiling that the cost of a pass sets for any drafter, and E0's
-checkpoints as verified block drafters.
+cycle. The protocol run on IFEval, as a workload and a check of exactness, is registered and confirmed by the author
+(`docs/e1.md`, Section 12) and runs after B1 (`bash scripts/ncp/e1_protocol.sh`). Before any product claim the
+LiteRT-LM measurement runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
+scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
+ceiling that the cost of a pass sets for any drafter, and E0's checkpoints as verified block drafters.
 
 E0's record: its pre-registration, the checks before the run, the decisions and the result are in
 [`docs/e0.md`](docs/e0.md). What the preprint draft is known to get wrong is listed in
