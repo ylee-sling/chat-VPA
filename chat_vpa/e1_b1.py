@@ -30,11 +30,31 @@ clears is the wall-clock loop built and measured (R8). The count also gives toke
 two passes: the realizer's and the verification's), the drafts at the training's block boundaries per slot, the
 committed-stream check (the backbone through this repository's path, B = K = 1, adapters off: in exact
 arithmetic it is accepted everywhere) and, per prompt, the first cycle's draft and its text.
+
+**The decoding loop (R8; docs/e1.md, Section 11.19).** The count cleared the gate (2.943 [2.860, 3.037] tokens per
+cycle), so B1 is measured in the loop that A3-0 runs in: Transformers' assisted ``generate``, with the released
+model verifying each cycle's drafts in its own pass. ``Gemma4AssistantBlockDrafter`` is B1 in that loop.
+
+- *The weights.* Two float32 copies of the target do not fit on the L4, so B1's realizer is built on
+  ``drafter_view``: a second module tree over the target's own weights (new objects for the text model, its layers
+  and their attention and MLP, which the realizer modifies in place; every parameter, buffer and other module the
+  target's). The target's passes run through no adapter wrapper, and nothing is copied.
+- *The keys.* The drafter reads the frozen backbone's keys and values of everything committed (Rule 1). At its
+  first cycle it takes them from the target's own cache after the target's prefill: its full-attention layers hold
+  every position, and its sliding layers the last W - 1. That is every key a window reads, because a window row at
+  or after the cache's end attends no further back than W - 1 positions. The older sliding positions are zeros that
+  no row attends to. From then on it keeps its own cache: each cycle's fused pass commits the tokens accepted since
+  the last one (the anchor and the drafts the target kept) through the frozen blocks, and drafts the next window,
+  in one pass (Prop. 2). So a cycle is two passes: the realizer's and the verification.
+- *The draft.* As the count drafts: K = 1, all B slots masked, the anchor the last token (the one the target has
+  not read yet), each slot the argmax of its posterior without [MASK], <pad> and <bos> (``block_sampler``'s draw at
+  temperature 0). A cycle verifies the first G drafts (G <= B).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -51,7 +71,8 @@ from chat_vpa.data import Example
 from chat_vpa.e1_common import write_json
 from chat_vpa.train_e0 import E0Config, E0Trainer
 
-__all__ = ["B1Config", "B1Trainer", "GATE", "chat_examples", "count", "rollouts_fingerprint"]
+__all__ = ["B1Config", "B1Trainer", "GATE", "Gemma4AssistantBlockDrafter", "block_drafter", "chat_examples", "count",
+           "drafter_view", "is_b1_run", "rollouts_fingerprint"]
 
 STAGE = "e1-b1"
 GATE = 2.3                       # S14 as amended: tokens per cycle against the model alone (predicted, 11.15)
@@ -123,14 +144,20 @@ class B1Trainer(E0Trainer):
 # train
 # ---------------------------------------------------------------------------------------------
 
-def _build(model: Any, spec: Any, cfg: B1Config, payload: dict[str, Any] | None = None) -> Any:
+def _build(model: Any, spec: Any, cfg: B1Config, payload: dict[str, Any] | None = None, view: bool = False) -> Any:
     """E0's realizer on ``model`` (the target, loaded by ``load_gemma4``) inside a block model, as ``train_e0``
-    builds it; with a checkpoint's ``payload``, its trained state. The encoders of other modalities are dropped."""
+    builds it; with a checkpoint's ``payload``, its trained state. The encoders of other modalities are dropped.
+    With ``view`` the realizer is built on ``drafter_view`` of ``model``'s text model, and ``model`` stays the
+    released model (the decoding loop)."""
     from chat_vpa.backbone import Stage0Realizer
     from chat_vpa.block_dfm import BlockDFM
 
     torch.manual_seed(cfg.seed)
-    realizer = Stage0Realizer.from_pretrained_model(model, spec)
+    if view:
+        inner = model.model
+        realizer = Stage0Realizer(drafter_view(getattr(inner, "language_model", inner)), model.lm_head, spec)
+    else:
+        realizer = Stage0Realizer.from_pretrained_model(model, spec)
     for tower in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
         if hasattr(model.model, tower):
             setattr(model.model, tower, None)                    # text only: frees the encoders' memory
@@ -328,6 +355,141 @@ def count_main(args: argparse.Namespace) -> int:
     (args.out / "count.md").write_text(text + "\n", encoding="utf-8")
     print(text)
     return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# the decoding loop (R8)
+# ---------------------------------------------------------------------------------------------
+
+def _own_containers(module: torch.nn.Module) -> torch.nn.Module:
+    """A new object of ``module``'s class with ``module``'s attributes, parameters, buffers and children, in
+    containers of its own: replacing a child of it, or hooking it, leaves ``module`` as it was."""
+    if "forward" in module.__dict__:
+        raise ValueError(f"{type(module).__name__} has a forward of its own instance (a hook library's?): a view of "
+                         "it would run the original")
+    clone = module.__class__.__new__(module.__class__)
+    state = dict(module.__dict__)
+    for key, value in state.items():
+        if key.startswith("_") and isinstance(value, (dict, set)):
+            state[key] = copy.copy(value)
+    clone.__dict__.update(state)
+    return clone
+
+
+def drafter_view(text_model: torch.nn.Module) -> torch.nn.Module:
+    """A second module tree over ``text_model``'s weights, for the realizer to modify in place: new objects for the
+    model, its layer list, every layer and every layer's attention and MLP; every parameter, buffer and other module
+    is ``text_model``'s own (the module docstring)."""
+    view = _own_containers(text_model)
+    layers = _own_containers(text_model.layers)
+    for index, layer in enumerate(text_model.layers):
+        clone = _own_containers(layer)
+        for name in ("self_attn", "mlp"):
+            clone._modules[name] = _own_containers(layer._modules[name])
+        layers._modules[str(index)] = clone
+    view._modules["layers"] = layers
+    return view
+
+
+def is_b1_run(path: str | Path) -> bool:
+    """Whether ``path`` is a run directory of B1 (its ``last.pt`` of stage ``e1-b1``)."""
+    checkpoint = Path(path) / "last.pt"
+    if not checkpoint.is_file():
+        return False
+    return torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True).get("stage") == STAGE
+
+
+class Gemma4AssistantBlockDrafter(torch.nn.Module):
+    """B1 as the drafter of Transformers' assisted ``generate`` (the module docstring). Its class name begins as
+    Transformers requires of a drafter that it hands the target's own cache and outputs
+    (``SinglePositionMultiTokenCandidateGenerator``); ``e1_decode.BlockCandidates`` calls it once per cycle, as
+    ``drafter(cache, commit, anchor)``, so that a hook counts its passes."""
+
+    drafts_blocks = True
+
+    def __init__(self, block_model: Any, config: Any, cfg: B1Config, forbidden: Sequence[int]) -> None:
+        from transformers import GenerationConfig
+
+        from chat_vpa.block_sampler import BlockSamplerConfig
+
+        super().__init__()
+        self.block = block_model
+        self.config = config                          # the target's: the same vocabulary, as generate checks
+        self.block_size = int(cfg.block_size)
+        self.sampler = BlockSamplerConfig(cfg.block_size, 1, cfg.schedule, "prefix", 0.0, 0.0)
+        self.banned = sorted({int(block_model.realizer.spec.mask_id), *(int(t) for t in forbidden)})
+        self.generation_config = GenerationConfig(num_assistant_tokens=self.block_size,
+                                                  num_assistant_tokens_schedule="constant")
+
+    def cache_from_target(self, past_key_values: Any, length: int) -> Any:
+        """The drafter's cache from the target's after its prefill: ``length`` committed positions. A full-attention
+        layer must hold all of them; a sliding layer at least the W - 1 last (fewer only if ``length`` is smaller),
+        and its older positions are zeros that no window row reads."""
+        from chat_vpa.block_dfm import BlockCache
+
+        realizer = self.block.realizer
+        layers = getattr(past_key_values, "layers", None)
+        if layers is None or len(layers) < realizer.num_kv_layers:
+            raise ValueError(f"the target's cache has no keys of its {realizer.num_kv_layers} KV-storing layers")
+        keys, values = {}, {}
+        for index in range(realizer.num_kv_layers):
+            k, v = layers[index].keys, layers[index].values
+            held = int(k.shape[2])
+            sliding = realizer.layer_types[index] == "sliding_attention"
+            if held > length or (held < length and (not sliding or held < min(length, realizer.window - 1))):
+                raise ValueError(f"layer {index} of the target's cache holds {held} positions, not the {length} "
+                                 "committed ones (or, if it slides, at least the last W - 1 of them)")
+            if held < length:
+                k = torch.cat([k.new_zeros(k.shape[0], k.shape[1], length - held, k.shape[3]), k], dim=2)
+                v = torch.cat([v.new_zeros(v.shape[0], v.shape[1], length - held, v.shape[3]), v], dim=2)
+            keys[index], values[index] = k, v
+        device = keys[0].device
+        pos = torch.arange(length, device=device)[None]
+        return BlockCache(keys, values, pos, torch.ones_like(pos, dtype=torch.bool))
+
+    @torch.no_grad()
+    def forward(self, cache: Any, commit: torch.Tensor | None, anchor: torch.Tensor) -> torch.Tensor:
+        """One cycle's B drafts ``[1, B]``: commits ``commit`` (``[1, C]``, or None) to ``cache`` in place and
+        drafts the window after ``anchor`` (``[1]``), in one fused pass at K = 1."""
+        from chat_vpa.canvas_sampler import _draw_in_chunks
+        from chat_vpa.flow import uniform_time_grid
+
+        realizer = self.block.realizer
+        bk, device = self.block_size, anchor.device
+        slots = torch.full((1, bk), realizer.spec.mask_id, dtype=torch.long, device=device)
+        masked = torch.ones((1, bk), dtype=torch.bool, device=device)
+        ((t, h),) = uniform_time_grid(1)
+        hidden = self.block.fused_pass(cache, commit, anchor, slots, masked, torch.full((1,), t, device=device),
+                                       torch.full((1,), h, device=device))[:, :bk]
+        drawn, _ = _draw_in_chunks(realizer, hidden[masked], self.sampler, self.banned, None)
+        return drawn.view(1, bk)
+
+
+def block_drafter(target: Any, run: str | Path, tokenizer: Any, checkpoint: str | Path | None = None) -> Any:
+    """B1 of ``run`` (its final checkpoint, unless ``checkpoint`` names another) as a drafter of ``target``, a
+    loaded ``Gemma4ForConditionalGeneration`` in float32, on ``target``'s own weights (``drafter_view``);
+    ``tokenizer`` is its Hugging Face tokenizer. B1 is built and loaded as its count builds it (``_build``)."""
+    from chat_vpa.backbone import RealizerSpec
+    from chat_vpa.data import HFTokenizer
+
+    path = Path(checkpoint) if checkpoint is not None else Path(run) / "last.pt"
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if payload.get("stage") != STAGE:
+        raise ValueError(f"{path} is not a B1 checkpoint")
+    cfg = B1Config.from_dict(payload["config"])
+    if checkpoint is None and int(payload["step"]) < cfg.steps:
+        raise ValueError(f"{path} is at step {payload['step']} of {cfg.steps}: the final checkpoint is measured")
+    spec = RealizerSpec.from_dict(payload["spec"])
+    ids = HFTokenizer(tokenizer)                                  # the count's ids of [MASK], <pad> and <bos>
+    if spec.mask_id != ids.mask_id:
+        raise ValueError(f"the checkpoint's [MASK] id {spec.mask_id} is not this tokenizer's ({ids.mask_id})")
+    weight = target.get_input_embeddings().weight
+    if weight.dtype != torch.float32:
+        raise ValueError(f"B1's decoding loop runs in float32 (S10, R8); the target is in {weight.dtype}")
+    block_model = _build(target, spec, cfg, payload, view=True).to(weight.device).eval()
+    drafter = Gemma4AssistantBlockDrafter(block_model, target.config, cfg, [ids.pad_id, ids.bos_id])
+    drafter.checkpoint, drafter.step = str(path), int(payload["step"])
+    return drafter.eval()
 
 
 def main(argv: list[str] | None = None) -> int:

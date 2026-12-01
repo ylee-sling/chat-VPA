@@ -12,6 +12,8 @@ nothing.
         --ceiling runs/e1-step0/ceiling/gpu-fp32 --against a1 a2 --out runs/e1-step1/breakeven
     python -m chat_vpa.e1_readings read --tables runs/e1-step1/measure/l4-fp32 runs/e1-step1/measure/l4-bf16 \\
         runs/e1-step1/measure/cpu-fp32 --vllm runs/e1-step1/measure/vllm --out runs/e1-step1/measure
+    python -m chat_vpa.e1_readings b1 --table runs/e1-step1/b1/measure --count runs/e1-step1/b1/count/count.json \\
+        --out runs/e1-step1/b1/measure
 
 A PyTorch table is a directory of ``e1_decode`` (``samples.jsonl``, ``summary.json``) whose arms are ``ar``,
 ``D-G`` (drafter D at draft length G through Transformers' own call) and ``D-G-clean`` (the accepted prefix's
@@ -28,6 +30,7 @@ keys). A vLLM table is a directory of ``e1_vllm`` whose arms are tagged ``off-1`
                 undecided
     R9          per drafter and G, tokens per cycle with the accepted prefix's keys minus with Transformers' own:
                 more, fewer, undecided; with the ratio of the decode rates beside it (described, not read)
+    R8          B1's decode rate over A1's at A1's best G in the same table, read as R7 (Section 11.6; ``b1``)
     S11         vLLM: R2 and R7 are read only if the interval of ``off-2``'s decode rate over ``off-1``'s lies
                 inside [0.98, 1.02]
 
@@ -59,10 +62,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-__all__ = ["best_length", "break_even", "line_fit", "pass_seconds", "read_one_pass", "read_pytorch", "read_vllm",
-           "render", "render_break_even", "render_one_pass", "verdict"]
+__all__ = ["best_length", "break_even", "line_fit", "pass_seconds", "read_block", "read_one_pass", "read_pytorch",
+           "read_vllm", "render", "render_block", "render_break_even", "render_one_pass", "verdict"]
 
 DRIFT = (0.98, 1.02)
+ONE_PASS = ("a30", "a3")                       # drafters of A3's one-pass loop (e1_decode.OnePassCandidates)
 _DRAFT = re.compile(r"^([a-z][a-z0-9]*)-([1-9]\d*)(-clean)?$")
 
 
@@ -302,6 +306,59 @@ def render_one_pass(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def read_block(table: Path, count: dict[str, Any] | None = None, references: Sequence[str] = ("a1", "a2", "a30")
+               ) -> dict[str, Any]:
+    """B1's table (docs/e1.md, Sections 11.6 and 11.19): R1 for every arm and R2's rule for every drafter, as
+    ``read_one_pass`` reads them; **R8**, B1's decode rate over A1's at A1's best G through Transformers' own call
+    (read as R7: clearly above or below 1); beside it, *described*, the same against every other reference and
+    every accepted-prefix arm in the table; and B1's tokens per cycle in the loop beside its count's (``count``,
+    ``e1_b1 count``'s result), which in float32 measure the same drafts along the same text."""
+    result = read_one_pass(table, "b1", references)
+    for row in result["against"]:
+        label = row["reference"].split("-")[0]
+        if label in ONE_PASS:                                    # its own loop: the accepted prefix, one call a cycle
+            row["keys"] = "one-pass loop"
+        row["registered"] = label == "a1" and row["keys"] == "Transformers'"
+    if not any(row["registered"] for row in result["against"]):
+        raise ValueError(f"{table} has no arm of A1 through Transformers' own call: R8 cannot be read")
+    if count is not None:
+        name = f"b1-{result['r2']['b1']['best_g']}"
+        result["count"] = {"tokens_per_cycle": count["gate"]["tokens_per_cycle"],
+                           "interval": count["gate"]["interval"], "block_size": count["block_size"],
+                           "loop": result["tokens_per_cycle"][name], "loop_arm": name}
+    return result
+
+
+def render_block(r: dict[str, Any]) -> str:
+    g = r["r2"]["b1"]["best_g"]
+    lines = [f"# E1 Step 1: B1 in {r['table']} (docs/e1.md, Sections 11.6 and 11.19)", "",
+             f"Where: {_where(r['environment'])}; {r['prompts']} prompts x {r['max_new_tokens']} tokens. Every number "
+             "is *measured* by this table's run, but for the count's, which is *counted* along the float32 table's "
+             "continuations; intervals are 95% paired bootstraps over prompts.", ""]
+    for name, x in r["r1"].items():
+        lines.append(f"- R1, {name}: {x['exact']} of {x['of']} prompts token-identical to ar: {x['reading']}")
+    for label, x in r["r2"].items():
+        lines.append(f"- R2's rule, {label} at its best G = {x['best_g']}: decode speed-up {x['speedup']:.3f} "
+                     f"[{x['low']:.3f}, {x['high']:.3f}]: {x['reading']}")
+    for x in r["against"]:
+        if x["registered"]:
+            lines.append(f"- **R8**, B1 at G = {g} against {x['reference']}: decode rate ratio {_ci(x['ratio'])}: "
+                         f"{x['reading']}")
+    how = {"Transformers'": "Transformers' keys", "accepted prefix": "the accepted prefix's keys",
+           "one-pass loop": "A3's one-pass loop"}
+    for x in r["against"]:
+        if not x["registered"]:
+            lines.append(f"- beside it (described), B1 against {x['reference']} ({how[x['keys']]}): "
+                         f"{_ci(x['ratio'])}: {x['reading']}")
+    cycles = ", ".join(f"{k} {v:.3f}" for k, v in r["tokens_per_cycle"].items() if v is not None)
+    lines.append(f"- tokens per cycle: {cycles}")
+    if "count" in r:
+        c = r["count"]
+        lines.append(f"- B1's count (B = {c['block_size']}, *counted*): {c['tokens_per_cycle']:.3f} [{c['interval'][0]:.3f}, "
+                     f"{c['interval'][1]:.3f}] tokens per cycle; in the loop ({c['loop_arm']}): {c['loop']:.3f}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------------------------
 # A3's break-even (docs/e1.md, Sections 6.1, 10.3 and 11.5)
 # ---------------------------------------------------------------------------------------------
@@ -497,6 +554,11 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--against", nargs="+", default=["a1", "a2"])
     o.add_argument("--breakeven", type=Path, default=None, help="breakeven.json: the bars beside the counts")
     o.add_argument("--out", type=Path, required=True)
+    k = sub.add_parser("b1", help="B1's table: R1, R2's rule, R8 against A1, and the count beside it")
+    k.add_argument("--table", type=Path, required=True)
+    k.add_argument("--count", type=Path, default=None, help="e1_b1 count's count.json")
+    k.add_argument("--against", nargs="+", default=["a1", "a2", "a30"], help="A1 (R8's) and the others, described")
+    k.add_argument("--out", type=Path, required=True)
     r = sub.add_parser("read", help="read the tables and write readings.json and readings.md")
     r.add_argument("--tables", type=Path, nargs="*", default=[])
     r.add_argument("--vllm", type=Path, default=None)
@@ -508,6 +570,20 @@ def main(argv: list[str] | None = None) -> int:
         if g is None:
             raise SystemExit(f"{args.table} has no arm of {args.drafter}")
         print(g)
+        return 0
+    if args.command == "b1":
+        from chat_vpa.e1_common import write_json
+
+        count = json.loads(args.count.read_text(encoding="utf-8")) if args.count else None
+        try:
+            result = read_block(args.table, count, args.against)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        args.out.mkdir(parents=True, exist_ok=True)
+        write_json(args.out / "b1.json", result)
+        text = render_block(result)
+        (args.out / "b1.md").write_text(text + "\n", encoding="utf-8")
+        print(text)
         return 0
     if args.command == "one-pass":
         bars = json.loads(args.breakeven.read_text(encoding="utf-8")) if args.breakeven else None

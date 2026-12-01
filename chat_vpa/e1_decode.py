@@ -16,6 +16,9 @@ Arms (all through the released model's own ``generate``, batch 1, ``do_sample=Fa
                 the drafter proposes G tokens per cycle, the target checks them in one pass and keeps those that
                 equal its own argmax
     D:G         the same with the drafter labelled D by ``--drafter D=PATH`` (Step 1: A1 and A2 in one run, S9)
+    b1:G        B1 (``--drafter b1=RUN``, a run directory of ``e1_b1``; docs/e1.md, Section 11.19): its realizer on the
+                target's own weights drafts a block of B tokens in one fused pass per cycle, from its own cache of
+                the accepted prefix (``BlockCandidates``); the target verifies the first G <= B of them
     D:G:clean   the same drafter through Transformers' own candidate generator, except that the target's keys it
                 hands the drafter are cut to the accepted prefix (``AcceptedPrefixKeys``; docs/e1.md, Section
                 11.9, flag 1: after a partly accepted cycle Transformers 5.21 also hands it rejected drafts' keys).
@@ -77,8 +80,8 @@ from chat_vpa.e1_common import (
     write_json,
 )
 
-__all__ = ["Arm", "PassCounter", "accepted_prefix", "accepted_prefix_keys", "decode_once", "first_difference",
-           "parse_arm", "summarize"]
+__all__ = ["Arm", "PassCounter", "accepted_prefix", "accepted_prefix_keys", "block_candidates", "decode_once",
+           "first_difference", "load_drafter", "parse_arm", "summarize"]
 
 _ARM = re.compile(r"^(ar)$|^(lookup):([1-9]\d*)$|^([a-z][a-z0-9]*):([1-9]\d*)(:clean)?$")
 
@@ -219,6 +222,58 @@ def one_pass_candidates() -> Iterator[None]:
         generation.SinglePositionMultiTokenCandidateGenerator = original
 
 
+@lru_cache(maxsize=1)
+def _block_class() -> Any:
+    """``SinglePositionMultiTokenCandidateGenerator`` for a block drafter (B1, ``e1_b1.Gemma4AssistantBlockDrafter``):
+    a cycle's drafts in one call of the drafter, which keeps its own cache of the accepted prefix in the generator
+    (``generate`` builds a generator anew for every call). It reads the target's cache once, after the prefill, and
+    neither its hidden states nor its shared keys: unlike Transformers' MTP loop it asks the target's passes for
+    none of them (``model_kwargs_overrides``)."""
+    from transformers.generation.candidate_generator import SinglePositionMultiTokenCandidateGenerator
+
+    class BlockCandidates(SinglePositionMultiTokenCandidateGenerator):
+        model_kwargs_overrides: dict[str, Any] = {}
+
+        def __init__(self, assistant_model: Any, *args: Any, **kwargs: Any) -> None:
+            if not getattr(assistant_model, "drafts_blocks", False):
+                raise ValueError(f"{type(assistant_model).__name__} is not a block drafter")
+            super().__init__(assistant_model, *args, **kwargs)
+            self._block_cache: Any = None
+
+        def get_candidates(self, input_ids: Tensor, model_kwargs: dict[str, Any], model_outputs: Any,
+                           is_first_iteration: bool, n_last_matches: int, **kwargs: Any) -> Any:
+            if is_first_iteration:                                            # as Transformers: the prefill first
+                return input_ids, None
+            drafter = self.assistant_model
+            count = min(int(self.num_assistant_tokens), self.main_model_max_length - input_ids.shape[1] - 1,
+                        drafter.block_size)
+            if count <= 0:
+                return input_ids, None
+            anchor = input_ids.shape[1] - 1                    # the last token: the target has not read it yet
+            if self._block_cache is None:
+                self._block_cache = drafter.cache_from_target(model_kwargs["past_key_values"], anchor)
+            start = int(self._block_cache.lengths[0])
+            commit = input_ids[:, start:anchor] if anchor > start else None
+            drafts = drafter(self._block_cache, commit, input_ids[:, anchor])
+            return torch.cat([input_ids, drafts[:, :count].to(input_ids.device)], dim=1), None
+
+    return BlockCandidates
+
+
+@contextmanager
+def block_candidates() -> Iterator[None]:
+    """Within the block, ``generate`` builds ``BlockCandidates`` where it would build Transformers' MTP candidate
+    generator."""
+    import transformers.generation.utils as generation
+
+    original = generation.SinglePositionMultiTokenCandidateGenerator
+    generation.SinglePositionMultiTokenCandidateGenerator = _block_class()
+    try:
+        yield
+    finally:
+        generation.SinglePositionMultiTokenCandidateGenerator = original
+
+
 @contextmanager
 def accepted_prefix_keys() -> Iterator[None]:
     """Within the block, ``generate`` builds ``AcceptedPrefixKeys`` where it would build Transformers' MTP
@@ -302,12 +357,19 @@ def decode_once(model: Any, assistant: Any, ids: Tensor, arm: Arm, max_new_token
     realiser = _ONE_PASS.get(id(drafter_model)) if drafter_model is not None else None
     if realiser is not None and arm.clean:
         raise ValueError(f"{arm.name}: a one-pass drafter always drafts with the accepted prefix's keys; drop ':clean'")
+    block = bool(getattr(drafter_model, "drafts_blocks", False))
+    if block and arm.clean:
+        raise ValueError(f"{arm.name}: a block drafter drafts from its own cache of the accepted prefix; drop ':clean'")
+    if block and arm.length > drafter_model.block_size:
+        raise ValueError(f"{arm.name}: the block drafter drafts {drafter_model.block_size} tokens a cycle, not "
+                         f"{arm.length}")
     body = getattr(getattr(realiser, "predictor", None), "body", None)
     predictor_body = body.model if body is not None else None         # A3's predictor runs its decoder only
     target = PassCounter(model, sync if profile else None)
     drafter = PassCounter(drafter_model, sync if profile else None)
     predictor = PassCounter(predictor_body, sync if profile else None)
-    keys = one_pass_candidates() if realiser is not None else accepted_prefix_keys() if arm.clean else _nothing()
+    keys = (block_candidates() if block else one_pass_candidates() if realiser is not None
+            else accepted_prefix_keys() if arm.clean else _nothing())
     try:
         with keys:
             sync()
@@ -438,6 +500,16 @@ def load_assistant(path: str | Path, dtype: str, device: torch.device) -> Any:
     return drafter
 
 
+def load_drafter(path: str | Path, dtype: str, device: torch.device, target: Any, tokenizer: Any) -> Any:
+    """The drafter of a ``--drafter`` path: B1 on ``target``'s own weights if ``path`` is a run directory of
+    ``e1_b1`` (``e1_b1.block_drafter``), otherwise ``load_assistant``'s."""
+    from chat_vpa.e1_b1 import block_drafter, is_b1_run
+
+    if is_b1_run(path):
+        return block_drafter(target, path, tokenizer)
+    return load_assistant(path, dtype, device)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="E1 Step 0: greedy decoding with and without a verified drafter",
                                 epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -480,7 +552,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("mtp arms need --assistant")
     model, tokenizer = load_target(args.model, args.dtype, device, args.threads)
     used = sorted({a.label for a in arms if a.kind == "mtp"})
-    assistant: Any = {label: load_assistant(paths[label], args.dtype, device) for label in used}
+    try:
+        assistant: Any = {label: load_drafter(paths[label], args.dtype, device, model, tokenizer) for label in used}
+    except ValueError as error:                         # a B1 run that is unfinished, or a precision it refuses
+        raise SystemExit(str(error)) from None
     prompts = read_prompts(args.prompts, args.limit)
     encoded = [torch.tensor([chat_ids(tokenizer, row["prompt"])], dtype=torch.long, device=device) for row in prompts]
     for ids in encoded[: args.warmup]:

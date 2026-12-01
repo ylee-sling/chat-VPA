@@ -66,6 +66,13 @@
 #                                         (otherwise it stops and says so); then S14's count along the float32
 #                                         table's continuations of the development prompts. 20 to 35 hours of the
 #                                         L4, predicted. show-b1: where it stands, and the count once it exists
+#   bash scripts/ncp/e1_step1.sh b1-measure
+#                                         B1's speed (R8; docs/e1.md, Section 11.19), in tmux (session e1-b1m), only if
+#                                         its count cleared S14's gate: the float32 L4 table of ar, A1 and A2 at their
+#                                         best G (both kinds of keys), A3-0 at its best G and B1 at G = B1_LENGTHS
+#                                         through its own loop (one fused pass of B1 a cycle on the target's own
+#                                         weights); its reading (R1, R2's rule, R8); about 2.5 hours (predicted).
+#                                         show-b1 prints the reading
 #
 # A2's parts, each skipped once done, so the command can be given again after a failure:
 #   rollouts  chat_vpa/e1_rollouts.py: the training prompts 0 to 99,999 (resuming after the timing run's first
@@ -115,9 +122,10 @@
 #   CALIBRATION [200] (count-static: training rollouts the own ranges are calibrated on)   EXTRA_STATIC [] (dry runs)
 #   B1_TIMING [100]   B1_MAX_HOURS [35] (the upper end of B1's predicted cost, Section 11.8)   EXTRA_B1 [] (more
 #   --set KEY=VALUE for a new B1 run; dry runs)   B1_DISK_GIB [12] (free disk B1's checkpoints need)
+#   B1_LENGTHS ["2 4 6 8 12 16"] (b1-measure: B1's draft lengths G)
 # A part that has finished is skipped. Never shuts the server down. Do not git pull while it runs.
 set -euo pipefail
-PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3 HELD_GROUPS CALIBRATION EXTRA_STATIC B1_TIMING B1_MAX_HOURS EXTRA_B1 B1_DISK_GIB"
+PASS_VARS="OUT ASSETS TRAIN_PROMPTS HELD_OUT BATCH_SIZE STOP_AT TIMING_EVAL EXTRA_TRAIN PARTS THREADS CPU_FP32_GIB MEASURE_PROMPTS MAX_NEW MAIN_ARMS CPU_PROMPTS CPU_MAX_NEW CPU_ARMS VLLM_LENGTHS VLLM_TIMEOUT EXTRA_DECODE EXTRA_VLLM A3_PARTS STEP0 EXTRA_COUNT SESSION P3 HELD_GROUPS CALIBRATION EXTRA_STATIC B1_TIMING B1_MAX_HOURS EXTRA_B1 B1_DISK_GIB B1_LENGTHS"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -154,6 +162,7 @@ case "$ACTION" in
   a3-predict|run-a3-predict) SESSION="${SESSION:-e1-a3p}" ;;
   count-litert|run-count-litert|count-held|run-count-held|count-static|run-count-static) SESSION="${SESSION:-e1-count}" ;;
   b1|run-b1|show-b1) SESSION="${SESSION:-e1-b1}" ;;
+  b1-measure|run-b1-measure) SESSION="${SESSION:-e1-b1m}" ;;
   a3-tables|run-a3-tables) SESSION="${SESSION:-e1-a3t}" ;;
   *)                 SESSION="${SESSION:-e1-timing}" ;;
 esac
@@ -177,6 +186,7 @@ B1_TIMING="${B1_TIMING:-100}"
 B1_MAX_HOURS="${B1_MAX_HOURS:-35}"
 EXTRA_B1="${EXTRA_B1:-}"
 B1_DISK_GIB="${B1_DISK_GIB:-12}"
+B1_LENGTHS="${B1_LENGTHS:-2 4 6 8 12 16}"
 VLLM_PY="$ASSETS/venvs/vllm/bin/python"
 
 timing_runs() {
@@ -491,7 +501,8 @@ PYEOF
 }
 
 train_a3() {
-  local variant="$1" start source sets=("slot_input=$variant") more=()
+  local variant="$1"
+  local start source sets=("slot_input=$variant") more=()
   [[ -f "$ROLLOUTS/.done" && -f "$HELD/.done" ]] || die "the rollouts are not written: bash scripts/ncp/e1_step1.sh a2"
   [[ -f "$A2/final/config.json" && -f "$MEASURE/readings.json" ]] || die "A2's run has not finished"
   start="$(a3_start)" || die "R6 could not be read from $MEASURE/readings.json"
@@ -672,7 +683,7 @@ from pathlib import Path
 
 out, limit = Path(sys.argv[1]), float(sys.argv[2])
 run = out / "b1"
-print("== E1 Step 1, B1 (docs/e1.md, Sections 11.6 and 11.17)")
+print("== E1 Step 1, B1 (docs/e1.md, Sections 11.6, 11.17 and 11.19)")
 if not (run / "config.json").exists():
     print("B1: not started (bash scripts/ncp/e1_step1.sh b1)")
     sys.exit(0)
@@ -704,7 +715,40 @@ for r in rows:
 count = out / "count" / "b1" / "count.md"
 print()
 print(count.read_text() if count.exists() else "count: not run")
+reading = out / "measure" / "l4-fp32-b1" / "b1.md"
+if reading.exists():
+    print()
+    print(reading.read_text())
 PYEOF
+}
+
+# B1's speed (R8; Section 11.19): only if its count cleared S14's gate. The float32 L4 table of ar, A1 and A2 at
+# their best G of the float32 table (both kinds of keys), A3-0 at its best G of its table and B1 at G = B1_LENGTHS
+# through its own loop; then its reading.
+b1_measure_runs() {
+  check_python
+  check_gpu_free
+  [[ -f "$B1/.done" && -f "$B1/last.pt" ]] || die "B1 has not finished: bash scripts/ncp/e1_step1.sh show-b1"
+  [[ -f "$OUT/count/b1/count.json" ]] || die "B1's count is missing: bash scripts/ncp/e1_step1.sh show-b1"
+  "$PY" -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["gate"]["clears"] else 1)' \
+    "$OUT/count/b1/count.json" || die "B1's count does not clear S14's gate: its loop is not measured (Section 11.17)"
+  [[ -f "$MEASURE/l4-fp32-a30/summary.json" ]] || die "A3-0's table is missing: bash scripts/ncp/e1_step1.sh a3-measure"
+  local device=() g1 g2 g30 g arms
+  if [[ "$REQUIRE_GPU" != 1 ]]; then device=(--device cpu); fi
+  g1="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32" --drafter a1)"
+  g2="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32" --drafter a2)"
+  g30="$("$PY" -m chat_vpa.e1_readings best --table "$MEASURE/l4-fp32-a30" --drafter a30)"
+  arms=(ar "a1:$g1" "a1:$g1:clean" "a2:$g2" "a2:$g2:clean" "a30:$g30")
+  for g in $B1_LENGTHS; do arms+=("b1:$g"); done
+  log "B1's table: ${arms[*]}"
+  # shellcheck disable=SC2086
+  step "$MEASURE/l4-fp32-b1" hard "$PY" -m chat_vpa.e1_decode --model "$IT_MODEL" --drafter "a1=$DRAFTER" \
+    --drafter "a2=$A2/final" --drafter "a30=$A3/final" --drafter "b1=$B1" --prompts "$PROMPTS" \
+    --limit "$MEASURE_PROMPTS" --max-new-tokens "$MAX_NEW" --dtype fp32 --arms "${arms[@]}" \
+    --out "$MEASURE/l4-fp32-b1" "${device[@]}" $EXTRA_DECODE
+  "$PY" -m chat_vpa.e1_readings b1 --table "$MEASURE/l4-fp32-b1" --count "$OUT/count/b1/count.json" \
+    --out "$MEASURE/l4-fp32-b1" > /dev/null
+  log "B1's table finished: bash scripts/ncp/e1_step1.sh show-b1"
 }
 
 # A3-0 in the other PyTorch tables (the author's decision of 30 November 2026; Section 11.16): bfloat16 on the L4
@@ -946,5 +990,7 @@ case "$ACTION" in
   b1)               start_tmux "$SESSION" "$OUT/b1.log" "bash scripts/ncp/e1_step1.sh run-b1" ;;
   run-b1)           b1_status=0; b1_runs || b1_status=$?; show_b1; exit "$b1_status" ;;
   show-b1)          show_b1 ;;
-  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert|count-held|show-held|a3-tables|count-static|show-static|b1|show-b1]" ;;
+  b1-measure)       start_tmux "$SESSION" "$OUT/b1-measure.log" "bash scripts/ncp/e1_step1.sh run-b1-measure" ;;
+  run-b1-measure)   b1_measure_runs; show_b1 ;;
+  *)       die "usage: e1_step1.sh [launch|run|show|a2|run-a2|show-a2|breakeven|a3 add|a3 replace|run-a3 VARIANT|show-a3|a3-measure|a3-oracle|a3-predict|count-litert|show-litert|count-held|show-held|a3-tables|count-static|show-static|b1|show-b1|b1-measure]" ;;
 esac
