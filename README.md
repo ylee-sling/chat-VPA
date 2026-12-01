@@ -74,8 +74,13 @@ scripts/ncp/e1_diagnose.sh`, Section 11.16) found the route sound in both direct
 float-trained weights meet in that file. Counted in PyTorch (Section 11.17), the copies' 4-bit weights cost A1 and
 A2 about a third of their accepted drafts and 8-bit inputs quantised per vector about 1%: neither explains drafting
 nothing. The file itself quantises the inputs and outputs of 22 of its 23 matrices with ranges fixed for Google's
-drafter, and A1's input projection is 7 to 11 times larger than the file's; that is being counted next, before the
-copies are written again with ranges of their own (`QUEUE="static b1" bash scripts/ncp/e1_queue.sh`). A3-0 at 6
+drafter, and A1's input projection is 7 to 11 times larger than the file's. Counted with those ranges, A1 and A2
+draft nothing; with ranges of their own they keep about two thirds of their accepted drafts, and their copies
+written with them do draft in LiteRT-LM (`QUEUE="static b1" bash scripts/ncp/e1_queue.sh`, Section 11.18). Yet the
+copies accept about a tenth of what Google's drafter accepts there, where the simulation predicts two thirds, while
+Google's drafter accepts more in the engine than simulated. A difference between the two runtimes' loops is the lead
+candidate: LiteRT-LM runs the drafter with its query one position before where Transformers runs it. Its diagnosis
+is built (`bash scripts/ncp/e1_gap.sh`), with a fold of the query projections that would absorb the shift. A3-0 at 6
 drafts decodes 1.62x the model alone in PyTorch on the L4 in float32, token for token the model's text, ahead of
 Google's drafter (1.45x) and A2 (1.54x) there, and it leads in bfloat16 on the L4 as well (1.61x, not token-identical);
 on the server's CPU A2 is faster (1.70x against 1.61x). At the same draft length A3-0 accepts fewer tokens than

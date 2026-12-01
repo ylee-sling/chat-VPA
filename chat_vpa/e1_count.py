@@ -191,12 +191,15 @@ def _is_out_of_memory(error: BaseException) -> bool:
 
 def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, examples: Sequence[dict[str, Any]],
                   lengths: Sequence[int], batch_size: int, pad_id: int, vocab_chunk: int = 1_024,
-                  engine: Sequence[str] | None = None, static: dict[str, Any] | None = None) -> dict[str, Any]:
+                  engine: Sequence[str] | None = None, static: dict[str, Any] | None = None,
+                  convention: Any = None) -> dict[str, Any]:
     """One drafter's counts along the examples (``e1_train.prepare``'s output); a batch that runs out of GPU memory
     is counted again in batches of half the size. With ``engine`` (groups of ``ENGINE_GROUPS``) the drafter
     computes inside ``engine_activations``; with ``static`` (``{"name", "path", "modules"}``, a ranges file) inside
     ``e1_static.static_activations``: its counts are then the LiteRT graph's arithmetic as far as that reaches, and
-    only its choice over the whole vocabulary is reported."""
+    only its choice over the whole vocabulary is reported. With ``convention`` (``e1_gap.Convention``) the drafter
+    is handed its inputs as that runtime's loop hands them (Section 11.18); only its choice over the whole
+    vocabulary is reported then too."""
     if engine and static:
         raise ValueError("a count simulates either the dynamic or the static 8-bit activations, not both")
     from transformers import Gemma4AssistantForCausalLM
@@ -204,6 +207,7 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
     from chat_vpa.e1_train import choice_hits, cluster_map, load_realiser, tokens_per_cycle
 
     drafter = Gemma4AssistantForCausalLM.from_pretrained(str(path), dtype=torch_dtype(dtype)).to(device).eval()
+    handle = convention.install(drafter) if convention is not None else None
     module = load_realiser(path, drafter).eval() if (Path(path) / "realiser.pt").exists() else None
     count = module.slots if module is not None else max(lengths)
     clusters = cluster_map(drafter)
@@ -245,7 +249,11 @@ def count_drafter(target: Any, path: Path, dtype: str, device: torch.device, exa
            **counted(hits, "clustered"), "whole_vocabulary": counted(overall, "overall"),
            # A LiteRT drafter read into Transformers (e1_p3_route.as_transformers) has the template's centroid
            # layer, not one of its own: only its choice over the whole vocabulary is its own.
-           "clustered_is_its_own": not engine and not static and not (Path(path) / "extracted.json").exists()}
+           "clustered_is_its_own": (not engine and not static and convention is None
+                                    and not (Path(path) / "extracted.json").exists())}
+    if convention is not None:
+        handle.remove()
+        out["convention"] = convention.report()
     if static:
         from chat_vpa.e1_static import group_of
 
