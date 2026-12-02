@@ -73,16 +73,18 @@ cycle at B = 16, K = 1, counted), below the bars of A2 (3.5) and A3-0 (3.7); its
 5,000 while its accuracy rose to the end, and the final checkpoint stands. Its decoding loop is built (B1 on a view
 of the target's own weights, its cache from the target's after the prefill, one fused pass a cycle) and R8's table
 is registered (`bash scripts/ncp/e1_step1.sh b1-measure`, about 3 hours, predicted; R8 predicted at about 0.90 by
-11.15's model, which flatters B1). The diagnosis ran on 2 December 2026 and is read (Section 11.20). W2 and W3 hold:
-Q5 is ruled out (LiteRT-LM's position costs the copies nothing), and no folded copy is written. The cache's 8 bits
-cost every drafter 8 to 17% (counted). The engine's own counters (*measured*) give Google's drafter 1.074 accepted
-drafts per round and the calibrated copies 0.115 and 0.123, four times below their fullest simulation, while
-Google's drafter sits half as much again above its own. W1 and W2c are not read: the registered accounting misses the
-runtime's rollback of a last round's surplus tokens (`tasks.cc`, *reported*). A re-read by T = n + R + A - D is built
-(`bash scripts/ncp/e1_gap.sh reread`), for the author to confirm. The proposal is to close P3's diagnosis, with the
-rest attributed to the LiteRT target's states (Q3) by elimination. The author launched `b1-measure` on 2 December
-2026 at 11:13 KST; Section 12 stays frozen without B1 unless R8 shows B1 beating A1. Next: `show-b1`, then the
-protocol run.** E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
+11.15's model, which flatters B1). The diagnosis ran on 2 December 2026 and is read (Sections 11.20, 11.21).
+Q5 is ruled out, and the cache's 8 bits cost every drafter 8 to 17% (counted). The registered accounting missed
+LiteRT-LM's rollback of a last round's surplus tokens (`tasks.cc`, *reported*); the re-read by T = n + R + A - D
+identified every engine and, by the author's decision, replaces "not read". W1 holds: the engine's own counters
+confirm the speed reading, with Google's drafter at 1.074 accepted drafts per round and the copies at 0.115 and
+0.123 (*measured*). W2c: the simulation reproduces Google's drafter within 1.5 (1.47) but not the copies (0.25 and
+0.27). The author closed P3 (2 December 2026): the rest is attributed to the LiteRT target's states (Q3) by
+elimination, and the fix is deferred to a deployed-target QAT arm in the mobile stage. R8 is measured (Section
+11.21): every arm of B1's table is exact; B1 at G = 8 decodes 1.069 [1.038, 1.104] times the model alone but 0.737
+[0.727, 0.747] of A1's rate (it costs clearly), its cycle 2.74 steps of the model alone against A1's 1.29. Section
+12 stays frozen without B1. The author launched the protocol run on 2 December 2026, 14:32 KST (about 27 hours,
+predicted). Next: `bash scripts/ncp/e1_protocol.sh show`, read by X1 to X5.** E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
 where it and the preprint disagree. The code on `main` is text-VPA's verified Stage 0 code (`docs/provenance.md`).
 The first experiment is E0 (preprint Sec. 6.2), developed on branch `e0`: the Block-DFM core, its tests, the rollout
@@ -403,8 +405,8 @@ C9).
   drafter's counters keep it. So T = n + R + A - D, with D at most the last round's accepted drafts. `rolled_back`
   identifies (R, A, D) by reproducing the logged rate's six significant digits; where a rate of exactly 1/6, 1/3 or
   2/3 leaves two solutions, the one with the fewest tokens rolled back is taken. Accepted drafts per round are 3 r
-  per conversation whatever the accounting. Whether `recount`'s reading replaces 11.18's "not read" is the author's
-  decision.
+  per conversation whatever the accounting. The author decided on 2 December 2026 that `recount`'s reading replaces
+  11.18's "not read" (Section 11.21: every engine identified on the server).
 - **A3's decoding loop is Transformers' `generate` with one candidate generator replaced** (`e1_decode`): a
   one-pass drafter sees the accepted prefix's keys, so its tables hold A1's and A2's clean arms beside their own.
 - **B1's loop is the same `generate` with `BlockCandidates`** (`docs/e1.md`, Section 11.19). B1's realizer is built on

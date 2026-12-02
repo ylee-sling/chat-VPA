@@ -83,7 +83,8 @@ candidate: LiteRT-LM runs the drafter with its query one position before where T
 ran (`bash scripts/ncp/e1_gap.sh`) and rules that out. By the engine's own counters, Google's drafter accepts 1.074
 drafts per round, and our copies 0.115 and 0.123 (measured). That is a quarter of what the fullest simulation
 predicts for them, while Google's drafter does half as much again as predicted. On this evidence a drafter must be
-trained against the deployed, quantised target; the attribution is by elimination, not by a test. A3-0 at 6
+trained against the deployed, quantised target; the attribution is by elimination, not by a test, and this part of
+E1 is closed (Section 11.21). A3-0 at 6
 drafts decodes 1.62x the model alone in PyTorch on the L4 in float32, token for token the model's text, ahead of
 Google's drafter (1.45x) and A2 (1.54x) there, and it leads in bfloat16 on the L4 as well (1.61x, not token-identical);
 on the server's CPU A2 is faster (1.70x against 1.61x). At the same draft length A3-0 accepts fewer tokens than
@@ -92,11 +93,12 @@ same drafter given the true block's code, accepts fewer tokens than A3-0, so by 
 trained. B1, E0's Block-DFM as a drafter the model verifies, which Step 0's bridge admitted (E0's checkpoints,
 unchanged, yield 2.6 tokens per backbone pass on MBPP code), is trained on the chat rollouts. Its count clears the
 gate that the author set for timing it: 2.943 [2.860, 3.037] tokens per cycle at 16 tokens a block, against 2.3
-(counted). That is below the 3.5 and 3.7 it would need to match A2 and A3-0 (predicted). Its decoding loop is built,
-on the target's own weights, and the table that times it against Google's drafter is registered (`bash
-scripts/ncp/e1_step1.sh b1-measure`, Section 11.19). The protocol run on IFEval, as a workload and a check of
-exactness, is registered and confirmed by the author (`docs/e1.md`, Section 12; `bash scripts/ncp/e1_protocol.sh`). Before any product claim the
-LiteRT-LM measurement runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
+(counted). That is below the 3.5 and 3.7 it would need to match A2 and A3-0 (predicted). In its decoding loop,
+on the target's own weights, B1 is exact and decodes 1.069 times the model alone, but only 0.737 of the rate of
+Google's drafter (measured; Section 11.21): its cycle costs a pass of the whole backbone. The protocol run on
+IFEval, as a workload and a check of exactness, is registered and confirmed by the author (`docs/e1.md`, Section 12;
+`bash scripts/ncp/e1_protocol.sh`), and is running. Before any product claim the LiteRT-LM measurement runs on a
+physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
 scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
 ceiling that the cost of a pass sets for any drafter, and E0's checkpoints as verified block drafters.
 
