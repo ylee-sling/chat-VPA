@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import subprocess
 from pathlib import Path
 
@@ -442,6 +443,133 @@ def test_rounds_and_accepted_drafts_from_a_rate_and_the_decoded_tokens():
     assert (s["rounds"], s["drafted"], s["accepted"]) == (40, 120, 32)
     assert s["rate"] == pytest.approx(32 / 120) and s["accepted_per_round"] == pytest.approx(0.8)
     assert s["tokens_per_round"] == pytest.approx(1.8) and s["same_text_as_reference"] == 1 and s["compared"] == 2
+
+
+def _conversation(rng, max_new, hit, stop_after):
+    """One conversation of LiteRT-LM 0.20.0's speculative loop, written from its sources (executor and tasks.cc):
+    a priming step emits one token, then every round emits its accepted drafts (0 to 3) and one token more; a stop
+    token after ``stop_after`` tokens, or the budget, ends the turn, and what the last call emitted beyond it is
+    rolled back. The drafter's counters keep every round whole. Returns (decoded tokens T, rounds, accepted drafts,
+    rolled back)."""
+    emitted = rounds = accepted = 0
+    first = True
+    while True:
+        a = sum(rng.random() < hit for _ in range(3)) if hit < 1 else 3
+        a = min(a, next(k for k in range(4) if k == 3 or rng.random() > hit))      # accepted drafts: a prefix
+        call = (1 if first else 0) + a + 1                                         # what this Decode call emits
+        rounds, accepted, first = rounds + 1, accepted + a, False
+        end = min(stop_after, max_new)
+        if emitted + call >= end:
+            return end, rounds, accepted, emitted + call - end
+        emitted += call
+
+
+def test_the_rollback_accounting_against_the_runtimes_loop():
+    rng = random.Random(7)
+    identified, rolled = 0, 0
+    for case in range(3000):
+        hit = rng.choice([0.0, 0.03, 0.1, 0.36, 0.6, 0.9])
+        max_new = rng.choice([1, 2, 5, 40, 256])
+        stop_after = rng.randint(1, 300)
+        t, rounds, accepted, d = _conversation(rng, max_new, hit, stop_after)
+        assert 0 <= d <= (4 if t == 1 else 3) and t == 1 + rounds + accepted - d   # the identity, by construction
+        logged = f"{accepted / (3 * rounds):.6g}"
+        got = gap.rolled_back(logged, [t])
+        assert got["identified"] and got["residual"] < 1e-3, case                  # the truth always fits
+        if got["solutions"] == 1:
+            identified += 1
+            assert (got["rounds"], got["accepted"], got["rolled_back"]) == (rounds, accepted, d), case
+        else:                          # a rate of 1/6, 1/3 or 2/3: the same drafts per round, the fewest rolled back
+            assert logged in ("0.166667", "0.333333", "0.666667"), case
+            assert got["accepted"] * rounds == accepted * got["rounds"] and got["rolled_back"] <= d, case
+            alternative = got["alternative"]
+            assert alternative["rolled_back"] >= d and alternative["accepted"] * rounds == accepted * alternative["rounds"]
+        rolled += d > 0
+        if d == 0:                                                                 # the registered accounting
+            plain = gap.rounds_and_accepted(float(logged), [t])
+            assert (plain["rounds"], plain["accepted"]) == (rounds, accepted) and plain["residual"] < 1e-3
+    assert identified >= 0.96 * 3000 and rolled > 300
+    # A rate of 1/3 holds (R, A, D) and (R + 1, A + 1, D + 2) alike: the fewest rolled back, the other beside it.
+    two = gap.rolled_back("0.333333", [1 + 10 + 10])
+    assert (two["rounds"], two["accepted"], two["rolled_back"], two["solutions"]) == (10, 10, 0, 2)
+    assert two["alternative"] == {"rounds": 11, "accepted": 11, "rolled_back": 2}
+    # A rate that no (R, A, D) reproduces: not identified, and the residual says so.
+    none = gap.rolled_back("0.123457", [30])
+    assert not none["identified"] and none["solutions"] == 0 and none["residual"] == 1.0
+    # Google's rate of 11.18 with one token rolled back: the registered accounting misses by 1 / (1 + 3 r).
+    t = 1 + 100 + 107 - 1
+    plain = gap.rounds_and_accepted(float(f"{107 / 300:.6g}"), [t])
+    assert plain["residual"] == pytest.approx(1 / (1 + 107 / 100), abs=1e-3)
+    assert gap.rolled_back(f"{107 / 300:.6g}", [t])["rolled_back"] == 1
+    # Two conversations in one engine, and an engine that never drafted.
+    both = gap.rolled_back(f"{(20 + 4) / (3 * (15 + 8)):.6g}", [1 + 15 + 20 - 2, 1 + 8 + 4 - 1])
+    assert (both["rounds"], both["accepted"], both["rolled_back"]) == (23, 24, 3) and both["identified"]
+    assert gap.rolled_back(None, [1, 1]) == {"rounds": 0, "accepted": 0, "rolled_back": 0, "residual": 0.0,
+                                             "identified": True, "solutions": 1}
+    with pytest.raises(ValueError, match="not a share"):
+        gap.rolled_back("1.5", [5])
+
+
+def _engine_run(path, conversations, tag_rates=None):
+    """An engine run's directory as ``engine`` writes it: per conversation (T, rounds, accepted), one engine each,
+    the summary by the registered accounting, the samples, and the log with each engine's rate as printed."""
+    path.mkdir(parents=True)
+    lines, engines, records = [], [], []
+    for i, (t, rounds, accepted) in enumerate(conversations):
+        printed = f"{accepted / (3 * rounds):.6g}"
+        lines += [f"@@ e1-gap engine {i} begin", f"I0000 x.cc:174] MTP Drafter - Success rate: {printed}",
+                  f"@@ e1-gap engine {i} end"]
+        engines.append({"engine": i, "ids": [f"p{i}"], "rate": float(printed), "decode_tokens": [t],
+                        **gap.rounds_and_accepted(float(printed), [t])})
+        records.append({"id": f"p{i}", "engine": i, "decode_tokens": t, "same_text_as_reference": True})
+    (path / "native.log").write_text("\n".join(lines) + "\n")
+    (path / "samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    summary = gap.engine_summary(engines, records)
+    summary.update({"model": {"file": f"{path.name}.litertlm"}, "environment": {"runtime": "LiteRT-LM 0.20.0",
+                    "backend": "cpu", "cpu_threads": 4}, "per_engine": 1, "max_new_tokens": 256})
+    (path / "summary.json").write_text(json.dumps(summary))
+    return path
+
+
+def test_the_recount_command_reads_w1_and_w2c_where_the_registered_accounting_did_not(tmp_path):
+    rng = random.Random(3)
+    truth, runs = {}, {}
+    for tag, hit in (("google", 0.36), ("control", 0.0), ("a1-cal", 0.04), ("a2-cal", 0.04)):
+        conversations = []
+        for _ in range(30):
+            t, rounds, accepted, _ = _conversation(rng, 256, hit, rng.randint(150, 300))
+            conversations.append((t, rounds, accepted))
+        truth[tag] = (sum(c[1] for c in conversations), sum(c[2] for c in conversations))
+        runs[tag] = _engine_run(tmp_path / "engine" / tag, conversations)
+    count = _count_result({"litert+file@lt+kv": 1.73, "a1-held+own@lt+kv": 1.46, "a2-held+own@lt+kv": 1.46})
+    _pair(count, "litert+file@lt+kv", "litert+file@lt", (0.9, 0.89, 0.92))
+    (tmp_path / "count").mkdir()
+    (tmp_path / "count" / "count.json").write_text(json.dumps(count))
+    speed = {"tokens_per_round": {"google": {"point": 2.06}, "a1-cal": {"point": 1.12}, "a2-cal": {"point": 1.12}}}
+    (tmp_path / "speed.json").write_text(json.dumps(speed))
+    registered = [json.loads((runs[tag] / "summary.json").read_text())["largest_residual"] for tag in runs]
+    assert max(registered) > gap.RESIDUAL_LIMIT                                    # the registered check fails
+    engines = []
+    for tag, run in runs.items():
+        out = tmp_path / "again" / tag
+        assert gap.main(["recount", "--run", str(run), "--out", str(out)]) == 0
+        again = json.loads((out / "summary.json").read_text())
+        assert (again["rounds"], again["accepted"]) == truth[tag]
+        assert again["accounting"]["identified"] == 30 and again["largest_residual"] < 1e-3
+        assert again["accounting"]["alternative_accepted_per_round"] == pytest.approx(
+            again["accepted_per_round"], abs=0.02)
+        assert "engines identified" in (out / "engine.md").read_text()
+        engines += ["--engine", f"{tag}={out}"]
+    assert gap.main(["read", "--count", str(tmp_path / "count"), "--speed", str(tmp_path / "speed.json"),
+                     *engines, "--out", str(tmp_path / "read")]) == 0
+    decision = json.loads((tmp_path / "read" / "decision.json").read_text())
+    assert decision["accounting"]["fits"] and decision["w1"]["files"]["control"]["agrees"]
+    assert {x["engine"] for x in decision["w2c"]["rows"]} == {"google", "a1-cal", "a2-cal"}
+    # A log whose rate is not the summary's is refused.
+    broken = tmp_path / "engine" / "google" / "native.log"
+    broken.write_text(broken.read_text().replace("Success rate: ", "Success rate: 0.9", 1))
+    with pytest.raises(SystemExit, match="cannot be counted again"):
+        gap.main(["recount", "--run", str(runs["google"]), "--out", str(tmp_path / "broken")])
 
 
 def _run(per_prompt, same=True):

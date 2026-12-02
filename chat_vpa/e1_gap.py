@@ -50,6 +50,18 @@ one token before its round; so the responses of an engine with n prompts and T d
 R = (T - n) / (1 + 3 r) rounds and accepted A = 3 r R drafts (integers, up to the log's six digits; the runtime
 counts every token of a round, a stop token's included). Nothing is timed: INFO logging slows the runtime.
 
+**The rollback** (``recount``; Section 11.20). That accounting misses one thing the runtime does (v0.20.0's
+``tasks.cc``): a round that emits tokens after its stop token, or beyond the turn's budget, has them rolled back
+(``SetCurrentStep``), so T, the runtime's decode count, no longer holds them, while the drafter's counters still
+count that round in full. So T = n + R + A - D, where D is what the conversations' last rounds rolled back: per
+conversation at most that round's accepted drafts (3 at most), or the whole round (4 at most) when the response is
+its first token alone. ``rolled_back`` tries every D and the rounds about (T - n + D) / (1 + 3 r), and keeps the
+(R, A, D) whose rate A / (3 R), printed as the runtime prints it (six significant digits), is the logged one. If
+none is, the engine is not identified (its residual is set to 1, and nothing of the run is read). More than one can
+be only where the rate is 1/6, 1/3 or 2/3 exactly (A / R = 1/2, 1 or 2, so that (R, A) and (R + dR, A + dA) with
+dR + dA = dD share it): they share the accepted drafts per round, and the one with the fewest tokens rolled back is
+taken, the other beside it.
+
 **The rules** W1 to W4 (Section 11.18) are read by ``read``.
 """
 
@@ -71,8 +83,8 @@ from typing import Any
 from chat_vpa.e1_common import file_sha256, read_prompts, write_json
 
 __all__ = ["CONVENTIONS", "Convention", "PAIRS", "PLAN", "convention", "engine_summary", "fold_queries",
-           "kv_scales", "parse_engine_log", "read", "render_read", "rotation", "rounds_and_accepted",
-           "write_folded"]
+           "kv_scales", "parse_engine_log", "read", "recount", "render_read", "rolled_back", "rotation",
+           "rounds_and_accepted", "write_folded"]
 
 CONVENTIONS = ("transformers", "lt", "lt+kv")
 DRAFTS_PER_ROUND = 3            # the file's verify signature takes 4 positions (Section 11.7): 3 drafts a round
@@ -511,10 +523,11 @@ MARK = re.compile(r"^@@ e1-gap engine (\d+) (begin|end)\s*$")
 RATE = re.compile(r"MTP Drafter - Success rate: ([-+0-9.eE]+|nan|inf)")
 
 
-def parse_engine_log(text: str) -> tuple[dict[int, float | None], int]:
+def parse_engine_log(text: str, raw: bool = False) -> tuple[dict[int, Any], int]:
     """Each engine's success rate from the runtime's log (its last "Success rate" line between the engine's markers;
-    None where it logged none), and how many such lines lay outside every engine's markers."""
-    rates: dict[int, float | None] = {}
+    None where it logged none), and how many such lines lay outside every engine's markers. With ``raw``, each rate
+    as the log prints it (a string)."""
+    rates: dict[int, Any] = {}
     current: int | None = None
     stray = 0
     for line in text.splitlines():
@@ -532,7 +545,7 @@ def parse_engine_log(text: str) -> tuple[dict[int, float | None], int]:
             if current is None:
                 stray += 1
             else:
-                rates[current] = float(found.group(1))
+                rates[current] = found.group(1) if raw else float(found.group(1))
     return rates, stray
 
 
@@ -553,6 +566,96 @@ def rounds_and_accepted(rate: float | None, decoded: Sequence[int], drafts: int 
     return {"rounds": whole_rounds, "accepted": whole_accepted,
             "residual": max(abs(rounds - whole_rounds), abs(accepted - whole_accepted)),
             "unrounded": [rounds, accepted]}
+
+
+def _printed(value: float) -> str:
+    """A double as the runtime's log prints it (C++'s default stream: six significant digits, %g)."""
+    return f"{value:.6g}"
+
+
+def rolled_back(rate: str | None, decoded: Sequence[int], drafts: int = DRAFTS_PER_ROUND) -> dict[str, Any]:
+    """An engine's rounds R, accepted drafts A and rolled-back tokens D from its logged rate (as printed) and its
+    responses' decoded tokens, by T = n + R + A - D (module docstring, *The rollback*): every (R, A, D) whose rate,
+    printed as the runtime prints it, is ``rate``. Identified if exactly one is."""
+    decoded = [int(t) for t in decoded]
+    n, ones = len(decoded), sum(1 for t in decoded if t == 1)
+    beyond = sum(decoded) - n
+    if rate is None:
+        return {"rounds": 0, "accepted": 0, "rolled_back": 0, "residual": 0.0 if beyond == 0 else 1.0,
+                "identified": beyond == 0, "solutions": int(beyond == 0)}
+    logged = float(rate)
+    if not math.isfinite(logged) or logged < 0 or logged > 1:
+        raise ValueError(f"a success rate of {rate} is not a share")
+    canonical = _printed(logged) == rate               # else the log printed more digits: compare the doubles
+    found: list[tuple[int, int, int, float]] = []
+    for d in range(0, drafts * n + ones + 1):
+        total = beyond + d                            # R + A
+        centre = total / (1.0 + drafts * logged)
+        for rounds in range(max(n, math.floor(centre) - 1), math.ceil(centre) + 2):
+            accepted = total - rounds
+            if accepted < 0 or accepted > drafts * rounds or d > accepted + ones:
+                continue
+            value = accepted / (drafts * rounds)
+            if (_printed(value) == rate) if canonical else (value == logged):
+                found.append((rounds, accepted, d, abs(centre - rounds)))
+    if found:
+        found.sort(key=lambda x: x[2])
+        rounds, accepted, d, residual = found[0]
+        out = {"rounds": rounds, "accepted": accepted, "rolled_back": d, "residual": residual, "identified": True,
+               "solutions": len(found)}
+        if len(found) > 1:                        # the rate is 1/6, 1/3 or 2/3: the same drafts per round
+            out["alternative"] = {"rounds": found[-1][0], "accepted": found[-1][1], "rolled_back": found[-1][2]}
+        return out
+    plain = rounds_and_accepted(logged, decoded, drafts)
+    return {"rounds": plain["rounds"], "accepted": plain["accepted"], "rolled_back": None, "residual": 1.0,
+            "identified": False, "solutions": 0}
+
+
+def recount(run: Path) -> dict[str, Any]:
+    """An engine run (``engine``'s directory: summary.json, samples.jsonl, native.log) counted again by
+    ``rolled_back``: the same summary with each engine's rounds, accepted drafts and rolled-back tokens, and the
+    registered accounting's numbers beside them."""
+    summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    records = [json.loads(line) for line in (run / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    printed, _ = parse_engine_log((run / "native.log").read_text(encoding="utf-8", errors="replace"), raw=True)
+    engines = []
+    for e in summary["engines"]:
+        rate = printed.get(e["engine"])
+        if (rate is None) != (e.get("rate") is None) or (rate is not None and float(rate) != e["rate"]):
+            raise ValueError(f"{run}: engine {e['engine']}'s rate in the log is not the summary's")
+        engines.append({**e, **rolled_back(rate, e["decode_tokens"]), "registered": {
+            k: e[k] for k in ("rounds", "accepted", "residual") if k in e}})
+    out = {k: v for k, v in summary.items() if k not in ("engines", "rounds", "drafted", "accepted", "rate",
+                                                         "accepted_per_round", "tokens_per_round",
+                                                         "largest_residual")}
+    out.update(engine_summary(engines, records))
+    other = [{**e, **e.get("alternative", {})} for e in engines]
+    alternative = engine_summary(other, records)
+    out["accounting"] = {"rule": "T = n + R + A - D, the runtime's rollback (docs/e1.md, Section 11.20)",
+                         "identified": sum(e["identified"] for e in engines), "engines": len(engines),
+                         "two_solutions": sum(1 for e in engines if e["solutions"] > 1),
+                         "rolled_back": sum(e["rolled_back"] or 0 for e in engines),
+                         "conversations_rolled_back": sum(1 for e in engines if e["rolled_back"]),
+                         "alternative_accepted_per_round": alternative["accepted_per_round"],
+                         "registered": {k: summary.get(k) for k in ("rounds", "accepted", "largest_residual")}}
+    return out
+
+
+def render_recount(summary: dict[str, Any]) -> str:
+    a = summary["accounting"]
+    registered = a["registered"]
+    return "\n".join([render_engine(summary), "",
+                      f"Counted again by the runtime's rollback (docs/e1.md, Section 11.20): {a['identified']} of "
+                      f"{a['engines']} engines identified (an (R, A, D) reproduces the logged rate's six digits), "
+                      f"{a['two_solutions']} of them by more than one (the fewest tokens rolled back taken; with the "
+                      f"most, {_three(a['alternative_accepted_per_round'])} accepted drafts per round); "
+                      f"{a['rolled_back']} tokens rolled back in {a['conversations_rolled_back']} conversations. "
+                      f"The registered accounting: {registered['rounds']} rounds, {registered['accepted']} accepted, "
+                      f"largest residual {registered['largest_residual']:.3f}."])
+
+
+def _three(x: float | None) -> str:
+    return "--" if x is None else f"{x:.3f}"
 
 
 def run_engine(args: argparse.Namespace) -> dict[str, Any]:
@@ -1065,6 +1168,9 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--cache-dir", type=Path, required=True)
     e.add_argument("--reference", type=Path, default=None, help="samples.jsonl with the reference's off texts")
     e.add_argument("--out", type=Path, required=True)
+    k = sub.add_parser("recount", help="an engine run counted again by the runtime's rollback (Section 11.20)")
+    k.add_argument("--run", type=Path, required=True, help="the engine run's directory")
+    k.add_argument("--out", type=Path, required=True)
     r = sub.add_parser("read", help="the rules W1 to W4")
     r.add_argument("--count", type=Path, default=None, help="the count's directory (count.json)")
     r.add_argument("--speed", type=Path, default=None, help="11.17's engine reading (engine.json)")
@@ -1097,6 +1203,17 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--per-engine must be positive")
         summary = run_engine(args)
         text = render_engine(summary)
+        (args.out / "engine.md").write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 0
+    if args.command == "recount":
+        try:
+            summary = recount(args.run)
+        except (OSError, ValueError, KeyError) as error:
+            raise SystemExit(f"{args.run} cannot be counted again: {error}") from None
+        args.out.mkdir(parents=True, exist_ok=True)
+        write_json(args.out / "summary.json", summary)
+        text = render_recount(summary)
         (args.out / "engine.md").write_text(text + "\n", encoding="utf-8")
         print(text)
         return 0

@@ -10,6 +10,10 @@
 #   bash scripts/ncp/e1_gap.sh          start in tmux (session e1-gap) and return
 #   bash scripts/ncp/e1_gap.sh run      the same in the foreground
 #   bash scripts/ncp/e1_gap.sh show     the reports (what the author pastes back), or where the run stands
+#   bash scripts/ncp/e1_gap.sh reread   the engine runs counted again by the runtime's rollback (Section 11.20:
+#                                       T = n + R + A - D) and W1 to W4 read over them (runs/e1-gap/read-rollback);
+#                                       CPU, seconds; whether it replaces the registered reading is the author's call
+#   bash scripts/ncp/e1_gap.sh show-reread
 #
 # Its parts (PARTS), in order, each skipped once done:
 #   fold       A1's and A2's query projections turned by one position (chat_vpa/e1_gap.py fold): the copies' read-back
@@ -209,6 +213,35 @@ read_part() {
   log "W1 to W4 read: bash scripts/ncp/e1_gap.sh show"
 }
 
+# The engine runs counted again by the runtime's rollback (Section 11.20), and W1 to W4 read over them.
+reread() {
+  check_python
+  needs "$OUT/count/.done"
+  local runs=() tag speed=()
+  for tag in google control a1-cal a2-cal a1-fold a2-fold; do
+    [[ -f "$OUT/engine/$tag/.done" ]] || continue
+    "$PY" -m chat_vpa.e1_gap recount --run "$OUT/engine/$tag" --out "$OUT/engine-rollback/$tag" > /dev/null \
+      || die "the engine run $tag could not be counted again"
+    runs+=(--engine "$tag=$OUT/engine-rollback/$tag")
+  done
+  [[ ${#runs[@]} -gt 0 ]] || die "no engine run to count again under $OUT/engine"
+  if [[ -f "$SPEED" ]]; then speed=(--speed "$SPEED"); else log "no speed reading of 11.17 ($SPEED): W1 is not read"; fi
+  "$PY" -m chat_vpa.e1_gap read --count "$OUT/count" "${speed[@]}" "${runs[@]}" --out "$OUT/read-rollback" \
+    > /dev/null || die "W1 to W4 could not be read ($OUT/read-rollback)"
+  log "counted again and read: bash scripts/ncp/e1_gap.sh show-reread"
+}
+
+show_reread() {
+  local path tag
+  for tag in google control a1-cal a2-cal a1-fold a2-fold; do
+    path="$OUT/engine-rollback/$tag/engine.md"
+    if [[ -f "$path" ]]; then echo "################ ${path#"$ROOT"/}"; cat "$path"; echo; fi
+  done
+  path="$OUT/read-rollback/reading.md"
+  if [[ -f "$path" ]]; then echo "################ ${path#"$ROOT"/}"; cat "$path"
+  else echo "${path#"$ROOT"/}: not written (bash scripts/ncp/e1_gap.sh reread)"; fi
+}
+
 run_all() {
   [[ -f "$IT_MODEL/config.json" && -f "$PROMPTS" ]] || die "the assets are missing under $ASSETS"
   mkdir -p "$OUT"
@@ -247,8 +280,10 @@ show() {
 }
 
 case "$ACTION" in
-  launch) start_tmux "e1-gap" "$OUT/gap.log" "bash scripts/ncp/e1_gap.sh run" ;;
-  run)    run_all; show ;;
-  show)   show ;;
-  *)      die "usage: e1_gap.sh [launch|run|show]" ;;
+  launch)      start_tmux "e1-gap" "$OUT/gap.log" "bash scripts/ncp/e1_gap.sh run" ;;
+  run)         run_all; show ;;
+  show)        show ;;
+  reread)      reread; show_reread ;;
+  show-reread) show_reread ;;
+  *)           die "usage: e1_gap.sh [launch|run|show|reread|show-reread]" ;;
 esac

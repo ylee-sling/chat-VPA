@@ -79,8 +79,11 @@ draft nothing; with ranges of their own they keep about two thirds of their acce
 written with them do draft in LiteRT-LM (`QUEUE="static b1" bash scripts/ncp/e1_queue.sh`, Section 11.18). Yet the
 copies accept about a tenth of what Google's drafter accepts there, where the simulation predicts two thirds, while
 Google's drafter accepts more in the engine than simulated. A difference between the two runtimes' loops is the lead
-candidate: LiteRT-LM runs the drafter with its query one position before where Transformers runs it. Its diagnosis
-(`bash scripts/ncp/e1_gap.sh`), with a fold of the query projections that would absorb the shift, is running. A3-0 at 6
+candidate: LiteRT-LM runs the drafter with its query one position before where Transformers runs it. The diagnosis
+ran (`bash scripts/ncp/e1_gap.sh`) and rules that out. By the engine's own counters, Google's drafter accepts 1.074
+drafts per round, and our copies 0.115 and 0.123 (measured). That is a quarter of what the fullest simulation
+predicts for them, while Google's drafter does half as much again as predicted. On this evidence a drafter must be
+trained against the deployed, quantised target; the attribution is by elimination, not by a test. A3-0 at 6
 drafts decodes 1.62x the model alone in PyTorch on the L4 in float32, token for token the model's text, ahead of
 Google's drafter (1.45x) and A2 (1.54x) there, and it leads in bfloat16 on the L4 as well (1.61x, not token-identical);
 on the server's CPU A2 is faster (1.70x against 1.61x). At the same draft length A3-0 accepts fewer tokens than
