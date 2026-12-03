@@ -92,6 +92,19 @@ the L4, 55 on the CPU), and every drafter pays over the model alone in every tab
 trained drafters lost more of their accepted tokens (11 to 21% against A1's 5 to 13%, computed). Nothing
 registered is left for the server's GPU, and `bash scripts/ncp/e1_backup.sh` packs the runs to copy off. Next: P1
 (the laptop) and the mobile stage's registration.**
+
+**E2 (Track 1; branch `e2-dflash` from `e0` at `c70a49d`; `docs/e2.md` is its ground truth): a light
+block-diffusion drafter (5 layers at the target's width, B = 16, K = 1, 200.6M parameters) that reads five
+intermediate layers of the frozen `google/gemma-4-E2B-it` through KV injection (DFlash, arXiv:2602.06036) and drafts
+a block in one call. Registered on 3 December 2026; the author confirmed its decisions D1 to D12 on 4 December
+2026 (08:01 KST). Stage 0's first attempt (3 December 2026, 23:38 KST) measured a cycle at G = 15 at 1.405 steps
+of the model alone in bfloat16 and 1.488 in float32, every arm exact in float32 (96 of 96), and failed K0-2 (the
+training probe at 22.29 GiB against 21.5); Stage 1 did not start. The trainer now recomputes the drafter's layers
+and the loss's logits in the backward pass (the same gradients, tested), the probe runs the trainer's own step on
+its largest batches (12,288 slots; about 13.9 GiB computed off the server), and Stage 0 runs again whole
+(`bash scripts/ncp/e2_overnight.sh`, then `show`). The bfloat16 oracle's low acceptance is the verification pass's
+rounding (`docs/e2.md`, Section 11.2): nothing to fix.**
+
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
 where it and the preprint disagree. The code on `main` is text-VPA's verified Stage 0 code (`docs/provenance.md`).
@@ -155,6 +168,15 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `scripts/ncp/e1_gap.sh` | | the diagnosis in tmux (session e1-gap): fold, calibrate, count, decide, the folded copies through route (a) where W2 and W3 call for them, the engine's counters on Google's file, the control, the calibrated and the folded copies, the reading; `show`: what the author pastes back; `reread` and `show-reread` (Section 11.20: the engine runs counted again by the rollback, W1 to W4 over them) |
 | `scripts/ncp/e1_diagnose.sh` | | the diagnosis of route (a)'s engine test (Section 11.15): `e1_p3.sh selftest` in the foreground, then in one tmux session the engine on the copies `sym` and `noise` and `e1_step1.sh run-count-litert` (`show`: the self-test's reports, the engine's reading, the count) |
 | `scripts/ncp/e1_backup.sh` | | what the runs leave on the server, in one archive to copy off before it is stopped (`docs/e1.md`, Section 12.7): `plan` (what is kept and left out, the sizes, the free space), `pack` (in tmux) or `run`, `show`; everything under `runs/` but the downloads, the environments, the runtimes' homes and P3's copies of Google's file, with a sha256 for every file kept and every download, the checkout's commit and each environment's packages; no GPU, nothing deleted |
+| `chat_vpa/e2_drafter.py` | | E2's drafter (`docs/e2.md`, Section 3): `KVBlockDrafter` (the context of the tapped target layers projected once and injected as keys and values in every layer; the anchor's own embedding and a mask vector as the block's inputs; the target's output layer shared, frozen), `hidden` (many blocks at once; `checkpoint=True` recomputes each layer in the backward pass), `ContextCache` and `draft` (one block after the accepted positions), `tap_features`, `spec_for`, `build_drafter`, checkpoints of stage `e2-kv` |
+| `chat_vpa/e2_decode.py` | | E2's loop: the released model's assisted `generate` with `KVBlockCandidates` (the target asked for the tapped layers only; each cycle's anchor recorded); arms `e2:G` and `e2:G:oracle` (the `ar` arm's tokens as drafts: a cost measurement that conditions on the reference), beside `e1_decode`'s arms |
+| `chat_vpa/e2_count.py` | | E2's count: the block's drafts after every anchor from one pass of the target, the loop's cycles walked per G (`walk`), tokens per cycle with paired bootstraps, the predicted speed-up with Stage 0's measured costs |
+| `chat_vpa/e2_data.py` | | E2's data (Section 5): the training mix (UltraChat `train_sft`, Dolly, CodeAlpaca at 40, 30, 30%, every prefix at those shares; a format directive on every third prompt), the held-out set, the sealed test set (No Robots `test`; `refuse_sealed`), rollouts of up to 1,024 new tokens in two stages of 512 |
+| `chat_vpa/e2_train.py` | | E2's pilot training (Section 6): random anchors in the response, slot weights exp(-(k - 1) / 7), `CappedCrossEntropy` (the soft-capped loss in chunks of `loss_chunk` slots, its logits computed again in the backward pass), `train_step` (also Stage 0's probe), the time plan of `--hours`, resumption, held-out curves |
+| `chat_vpa/e2_stage0.py` | | Stage 0 (Section 7): cycle costs with an untrained drafter (`e2:G`, `e2:G:oracle`), exactness, `partings` (where each arm parts from `ar`; the oracle's tokens per cycle before and after), the training probe on the trainer's largest batches (`probe_shapes`), the kill-gates K0-1 to K0-4 (exit status 3) |
+| `chat_vpa/e2_report.py` | | the overnight run's page and the pilot's reading P-GO, P-EXTEND, P-STOP (Section 8.2) |
+| `scripts/ncp/e2_overnight.sh` | | E2's night: the setup (downloads, prompts, the E2 tests) in the foreground, then Stage 0 and, only if it clears, Stage 1 in tmux (session e2); a kill-gate writes `runs/e2/KILLED`; a relaunch clears it, keeps a failed Stage 0 under `runs/e2/stage0-attempts/` and reuses the downloads and prompts; `show` |
+| `docs/e2.md` | | the pre-registration of E2 (confirmed 4 December 2026) and its record: the target's choice and the cycle-cost model, the drafter, the loop and the count, the data, the training and its memory (6.1), Stage 0's gates, Stage 1's readings, the decisions D1 to D12, Stage 0's attempts (11.1) and the bfloat16 oracle (11.2) |
 | `docs/e1.md` | | the pre-registration of E1 (Step 0 confirmed and frozen, 25 November 2026): the question and the author's decisions, setup and preflight, Step 0's measurements and timing rules, reading rules R1 to R5, choices C1 to C11; Step 1 as a sketch with A3's design (D1 to D8, its oracle and break-even gates) and the prior work on block latents; what could not be tested off the server; Step 0's tables and their readings (Section 10); Step 1's draft registration, S1 to S14 with A3's D1 to D8 (Section 11); the protocol run's registration, a draft for the author (Section 12) |
 | `docs/e0.md` | Secs. 6.2, 6.4 | the pre-registration of E0: the checks before the run and their reading rules, the open choices C1 to C12, H1 to H3 verbatim, the table E0 fills, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
@@ -175,6 +197,8 @@ ruff check .                            # must pass
 3. **Nothing is selected on a test set.** Diagnostics use MBPP's validation split (90 problems). HumanEval and
    MBPP's test split stay untouched until a protocol run. In E1 everything is tuned on the development prompts
    (`runs/assets/prompts/dev.jsonl`); IFEval has no development split and stays untouched until a protocol run.
+   In E2 IFEval, which E1's protocol run spent, is the development set, and No Robots' `test` split is the sealed
+   test set: `e2_data.refuse_sealed` stops every E2 reader at its ids (`docs/e2.md`, Section 5).
 4. **One change per run** where possible (the predecessor's second Stage 0 run changed two things and their
    effects could not be separated).
 5. **Anything that conditions on the reference is labelled as such** and never reported as the method.
@@ -185,7 +209,8 @@ ruff check .                            # must pass
    author's request of 23 November 2026): routine engineering, repository formatting and minor implementation
    choices are made, recorded where they belong and reported, not proposed. Pause for the author only when a
    decision affects a pre-registered protocol, a scientific conclusion or a significant amount of GPU time.
-8. **Git:** `main` holds the import; work on E0 goes to branch `e0`; pull requests when the author asks.
+8. **Git:** `main` holds the import; E0 and E1 are on branch `e0`; E2 is on `e2-dflash` (from `e0` at `c70a49d`);
+   pull requests when the author asks.
 9. **Commit trailers** (the author's request of 23 November 2026). Every commit message ends with one block of
    trailers, with no blank line inside it (git and GitHub read only the last paragraph as trailers): first
    `Co-authored-by: Yeonseok Lee <ylee@sling.ai.kr>`, then the attribution lines that the session's instructions
@@ -432,3 +457,24 @@ C9).
 - **In bfloat16 the model's own `generate` and this repository's realizer path can choose different tokens**
   (2 of 48 positions on the tests' tiny model; none in float32): a check of exact equality between two code
   paths is made in float32, or its bfloat16 result is reported as a measurement.
+
+### E2 (3 and 4 December 2026; `docs/e2.md` is E2's ground truth)
+
+- **The drafter holds none of the target's weights and writes into none.** The target's output layer is shared,
+  frozen and passed as an argument; the drafter's mask vector and final norm start from the target's
+  (`build_drafter`). Its tokenizer's mask token is found by name where the tokenizer registers none (E0's rule).
+- **A block sees the context of every position before its anchor** (no window), its own slots both ways, and no
+  other block. The context cache stores accepted positions only. The batched `hidden` and the cached `draft` give
+  the same states, and the count's cycles and drafter calls are the loop's passes and anchors (tested).
+- **The oracle arm conditions on the reference** (agreement 5): a cost measurement, never a result. In bfloat16 it
+  stops accepting at its first parting from `ar`, which the verification pass's rounding causes (`docs/e2.md`,
+  Section 11.2); only its cycles before the parting are all-accept cycles. In float32 nothing parts.
+- **Stage 0's cycle costs use an untrained drafter**: a cycle's cost does not depend on the weights. Its training
+  probe is the trainer's own `train_step` on the trainer's largest batches, with the decode table's drafter freed
+  first; a probe batch that needs micro-batches fails K0-2.
+- **Training memory changes memory, not mathematics** (4 December 2026): `checkpoint_layers` recomputes each
+  drafter layer, its keys and values of the context included, in the backward pass; `CappedCrossEntropy` keeps no
+  logits and computes them again in place, chunk by chunk, in float32 (float64 if the output layer is). Their tests
+  (the plain path's states and gradients, a float64 reference written with autograd's functions, `gradcheck`, what
+  autograd keeps) stay.
+

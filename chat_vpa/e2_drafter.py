@@ -24,7 +24,10 @@ Transformers 5.21 as ``DFlashTokenCandidateGenerator`` and its assistant model),
 Two ways to run it give the same hidden states (tested):
 
     ``hidden``                       many blocks of many sequences at once, each seeing its own prefix of the
-                                     context (training, and the count of ``e2_count``)
+                                     context (training, and the count of ``e2_count``); with ``checkpoint`` (the
+                                     trainer's default) each layer keeps only its input for the backward pass and
+                                     is computed again there: the same states and gradients (tested), for the
+                                     memory of one layer's activations instead of five
     ``ContextCache`` + ``draft``     one block after a cache of every layer's context keys and values, which a
                                      decoding loop extends by the positions accepted in each cycle (``e2_decode``)
 
@@ -43,6 +46,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as recompute
 
 __all__ = ["STAGE", "ContextCache", "DrafterSpec", "KVBlockDrafter", "RMSNorm", "block_logits", "build_drafter",
            "load_drafter", "rotate", "save_drafter", "spec_for", "tap_features", "tap_layers", "text_model"]
@@ -147,6 +151,12 @@ class DraftLayer(nn.Module):
         keys = rotate(self.k_norm(self._heads(self.k_proj(states))), positions[..., None, :], self.theta)
         return keys, self._heads(self.v_proj(states))
 
+    def with_context(self, h: Tensor, positions: Tensor, context: Tensor, context_positions: Tensor,
+                     visible: Tensor | None) -> Tensor:
+        """The layer after computing its own keys and values of the context ``context`` ``[S, T, d]`` at
+        ``context_positions``: what a checkpoint of the layer computes again in the backward pass."""
+        return self(h, positions, self.keys_values(context, context_positions), visible)
+
     def forward(self, h: Tensor, positions: Tensor, context: tuple[Tensor, Tensor], visible: Tensor | None
                 ) -> Tensor:
         """``h`` ``[S, A, B, d]``: A blocks of B slots at ``positions`` ``[S, A, B]``. ``context`` is this layer's
@@ -227,21 +237,32 @@ class KVBlockDrafter(nn.Module):
             h = layer(h, positions, layer_context, visible)
         return self.norm_out(h)
 
-    def hidden(self, features: Tensor, anchor_embeddings: Tensor, anchors: Tensor, valid: Tensor | None = None
-               ) -> Tensor:
+    def hidden(self, features: Tensor, anchor_embeddings: Tensor, anchors: Tensor, valid: Tensor | None = None,
+               checkpoint: bool = False) -> Tensor:
         """Many blocks at once. ``features`` ``[S, T, taps * d]`` are the target's tap states of each sequence;
         block ``[s, a]`` has its anchor at position ``anchors[s, a]`` (``[S, A]``), the anchor's embedding
         ``anchor_embeddings[s, a]`` (``[S, A, d]``), and sees the context of every position before its anchor
-        that ``valid`` ``[S, T]`` (None: all) marks as a real token. Returns ``[S, A, B, d]``."""
+        that ``valid`` ``[S, T]`` (None: all) marks as a real token. Returns ``[S, A, B, d]``. With ``checkpoint``
+        and gradients on, each layer (its keys and values of the context included) is computed again in the
+        backward pass from its input, which is all it keeps; the drafter draws nothing at random, so the
+        recomputation is the same function."""
         s, t = features.shape[:2]
         device = features.device
         positions = torch.arange(t, device=device).expand(s, t)
-        context = self.context_keys_values(self.encode_context(features), positions)
+        context = self.encode_context(features)
         visible = positions[:, None, :] < anchors[:, :, None]                       # [S, A, T]
         if valid is not None:
             visible = visible & valid[:, None, :]
         offsets = torch.arange(self.spec.block_size, device=device)
-        return self.run_blocks(self.block_inputs(anchor_embeddings), anchors[:, :, None] + offsets, context, visible)
+        block_positions = anchors[:, :, None] + offsets
+        inputs = self.block_inputs(anchor_embeddings)
+        if not (checkpoint and torch.is_grad_enabled()):
+            return self.run_blocks(inputs, block_positions, self.context_keys_values(context, positions), visible)
+        h = inputs
+        for layer in self.layers:
+            h = recompute(layer.with_context, h, block_positions, context, positions, visible, use_reentrant=False,
+                          preserve_rng_state=False)
+        return self.norm_out(h)
 
     def draft(self, cache: ContextCache, anchor_embedding: Tensor, slots: int | None = None) -> Tensor:
         """One block after ``cache`` (every position before the anchor): the hidden states of its drafted slots

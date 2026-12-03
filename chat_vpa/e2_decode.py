@@ -27,8 +27,9 @@ it by the positions the target has just accepted: all of the prompt after the pr
 accepted drafts of each cycle. So the context is always every token before the new anchor, as in training.
 
 ``samples.jsonl`` and ``summary.json`` are ``e1_decode``'s (``summarize``: decode tok/s, tokens per cycle,
-exactness against ``ar``, paired-bootstrap speed-ups), so E1's readers apply. Nothing of the sealed test set is
-decoded here.
+exactness against ``ar``, paired-bootstrap speed-ups), so E1's readers apply; an e2 record also holds each cycle's
+anchor (``anchors``, new-token indices: a cycle at anchor j yields the tokens up to the next cycle's anchor).
+Nothing of the sealed test set is decoded here.
 """
 
 from __future__ import annotations
@@ -73,6 +74,7 @@ class Gemma4AssistantKVBlockDrafter(nn.Module):
                                                   num_assistant_tokens_schedule="constant")
         self._target = (target,)                          # a tuple: not a submodule of the drafter
         self.replay: tuple[int, Sequence[int]] | None = None    # (prompt length, the reference's new tokens)
+        self.cycle_lengths: list[int] = []                # the sequence's length at each cycle's start
 
     @property
     def device(self) -> torch.device:
@@ -108,6 +110,7 @@ def _candidates_class() -> Any:
             if is_first_iteration:                                # as Transformers: the prefill first
                 return input_ids, None
             assistant = self.assistant_model
+            assistant.cycle_lengths.append(int(input_ids.shape[1]))
             count = min(int(self.num_assistant_tokens), self.main_model_max_length - input_ids.shape[1] - 1,
                         assistant.block_size - 1)
             if count <= 0:
@@ -162,6 +165,7 @@ def decode_e2(model: Any, assistant: Gemma4AssistantKVBlockDrafter, ids: Tensor,
     assistant.generation_config.num_assistant_tokens = g
     assistant.generation_config.num_assistant_tokens_schedule = "constant"
     assistant.replay = None if reference is None else (int(ids.shape[1]), list(reference))
+    assistant.cycle_lengths = []
     arrival = _Arrival(sync)
     target, drafter = PassCounter(model), PassCounter(assistant)
     try:
@@ -181,7 +185,8 @@ def decode_e2(model: Any, assistant: Gemma4AssistantKVBlockDrafter, ids: Tensor,
     first = (arrival.first_time - start) if arrival.first_time is not None else end - start
     return {"tokens": tokens, "seconds": end - start, "first_seconds": first,
             "first_tokens": arrival.first_tokens if arrival.first_time is not None else len(tokens),
-            "target_passes": target.calls, "drafter_passes": drafter.calls}
+            "target_passes": target.calls, "drafter_passes": drafter.calls,
+            "anchors": [n - int(ids.shape[1]) - 1 for n in assistant.cycle_lengths]}
 
 
 def parse_arms(texts: Sequence[str], labels: Sequence[str]) -> list[dict[str, Any]]:

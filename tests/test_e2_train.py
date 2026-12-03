@@ -27,7 +27,7 @@ from chat_vpa.e2_drafter import block_logits, tap_features  # noqa: E402
 
 def _cfg(**values) -> tr.TrainConfig:
     return tr.TrainConfig(**{"block_size": 6, "num_layers": 2, "num_heads": 4, "taps": 3, "max_tokens": 120,
-                             "max_sequences": 4, "max_anchors": 5, "pool": 8, "vocab_chunk": 7, **values})
+                             "max_sequences": 4, "max_anchors": 5, "pool": 8, "loss_chunk": 7, **values})
 
 
 def _examples(count: int = 9, seed: int = 0) -> list[dict]:
@@ -52,6 +52,11 @@ def test_schedule_weights_and_the_plan():
     with pytest.raises(SystemExit):
         tr.TrainConfig.with_overrides(["nothing=1"])
     assert tr.TrainConfig.with_overrides(["max_anchors=12", "lr=1e-3"]).max_anchors == 12
+    assert tr.TrainConfig().checkpoint_layers is True and tr.TrainConfig().loss_chunk == 512
+    for text, value in (("0", False), ("false", False), ("1", True), ("True", True)):
+        assert tr.TrainConfig.with_overrides([f"checkpoint_layers={text}"]).checkpoint_layers is value
+    with pytest.raises(SystemExit):
+        tr.TrainConfig.with_overrides(["checkpoint_layers=maybe"])
 
 
 def test_prepare_keeps_the_stop_token_and_drops_what_cannot_be_drafted():
@@ -105,23 +110,57 @@ def test_a_batch_has_distinct_anchors_in_the_response_and_the_rollouts_tokens_as
         assert sorted(wide.anchors[row, :count].tolist()) == list(range(example["start"], len(example["ids"]) - 1))
 
 
-def test_the_chunked_cross_entropy_and_its_gradient_are_the_direct_ones():
+def _direct(rows: torch.Tensor, head: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor, cap: float | None):
+    """The weighted capped cross-entropy written out in float64, through autograd's own functions."""
+    logits = rows @ head.double().T
+    if cap is not None:
+        logits = torch.tanh(logits / cap) * cap
+    return (-torch.log_softmax(logits, -1)[torch.arange(rows.shape[0]), targets] * weights.double()).sum()
+
+
+@pytest.mark.parametrize("cap", [None, 3.0])
+def test_the_chunked_cross_entropy_and_its_gradient_are_the_direct_ones(cap):
     torch.manual_seed(0)
-    rows = torch.randn(23, 16, requires_grad=True)
+    rows = (torch.randn(23, 16) * 2).requires_grad_()
     head = torch.randn(40, 16)
     targets, weights = torch.randint(0, 40, (23,)), torch.rand(23)
-    for cap in (None, 3.0):
-        total = tr.weighted_cross_entropy(rows, head, targets, weights, cap, chunk=5)
-        logits = rows.detach().double() @ head.double().T
-        if cap is not None:
-            logits = torch.tanh(logits / cap) * cap
-        direct = (-torch.log_softmax(logits, -1)[torch.arange(23), targets] * weights.double()).sum()
-        assert float(total.detach()) == pytest.approx(float(direct), rel=1e-5)
-        (gradient,) = torch.autograd.grad(total, rows)
-        whole = tr.weighted_cross_entropy(rows, head, targets, weights, cap, chunk=1000)
-        (reference,) = torch.autograd.grad(whole, rows)
-        torch.testing.assert_close(gradient, reference, rtol=1e-5, atol=1e-6)
-        assert float(tr.weighted_cross_entropy(rows.detach(), head, targets, weights, cap, chunk=4)) == pytest.approx(float(direct), rel=1e-5)
+    reference_rows = rows.detach().double().requires_grad_()
+    direct = _direct(reference_rows, head, targets, weights, cap)
+    (reference,) = torch.autograd.grad(direct, reference_rows)
+    for chunk in (1, 5, 23, 1000):
+        total = tr.weighted_cross_entropy(rows, head, targets, weights, cap, chunk)
+        assert total.dtype == torch.float32 and float(total.detach()) == pytest.approx(float(direct.detach()), rel=1e-5)
+        (gradient,) = torch.autograd.grad(total * 0.7, rows)                 # an upstream gradient other than 1
+        torch.testing.assert_close(gradient.double(), 0.7 * reference, rtol=1e-4, atol=1e-6)
+        without = tr.weighted_cross_entropy(rows.detach(), head, targets, weights, cap, chunk)
+        assert float(without) == pytest.approx(float(direct.detach()), rel=1e-5)
+
+
+def test_the_cross_entropy_passes_gradcheck_and_keeps_no_logits_for_the_backward_pass():
+    torch.manual_seed(1)
+    rows = torch.randn(7, 5, dtype=torch.float64, requires_grad=True)
+    head = torch.randn(11, 5, dtype=torch.float64)
+    targets, weights = torch.randint(0, 11, (7,)), torch.rand(7, dtype=torch.float64)
+    for cap in (None, 2.0):
+        assert torch.autograd.gradcheck(lambda r, cap=cap: tr.weighted_cross_entropy(r, head, targets, weights, cap, 3),
+                                        (rows,))
+    # What autograd keeps: the inputs and one logsumexp per slot, never a slot-by-vocabulary tensor.
+    big_rows, big_head = torch.randn(64, 8, requires_grad=True), torch.randn(500, 8)
+    saved: list[torch.Size] = []
+
+    def pack(tensor: torch.Tensor) -> torch.Tensor:
+        saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        total = tr.weighted_cross_entropy(big_rows, big_head, torch.randint(0, 500, (64,)), torch.rand(64), 30.0, 16)
+    assert saved and max(torch.Size(shape).numel() for shape in saved) == 500 * 8      # the output layer itself
+    assert all(64 * 500 > torch.Size(shape).numel() for shape in saved)
+    total.backward()
+    assert big_rows.grad is not None and bool(torch.isfinite(big_rows.grad).all())
+    with pytest.raises(ValueError, match="frozen"):
+        tr.weighted_cross_entropy(big_rows, big_head.requires_grad_(), torch.zeros(64, dtype=torch.long), torch.rand(64),
+                                  None, 16)
 
 
 @pytest.fixture(scope="module")
@@ -135,7 +174,7 @@ def test_the_batch_loss_is_the_weighted_mean_over_blocks_written_out(tiny):
     drafter = randomized(target, tokenizer)
     cfg = _cfg()
     batch = tr.make_batch(_examples(4, seed=5), cfg, pad_id=0, seed=3)
-    total = float(tr.batch_loss_sum(drafter, target, batch, cfg.vocab_chunk, False).detach())
+    total = float(tr.batch_loss_sum(drafter, target, batch, cfg.loss_chunk, False).detach())
     features = tap_features(target, batch.ids, batch.valid.long(), drafter.spec.taps)
     head = target.get_output_embeddings().weight
     expected = 0.0
@@ -160,32 +199,32 @@ def test_micro_batches_give_the_whole_batchs_gradient(tiny, monkeypatch):
     drafter = randomized(target, tokenizer).train()
     cfg = _cfg()
     batch = tr.make_batch(_examples(4, seed=7), cfg, pad_id=0, seed=1)
-    loss, micro = tr.loss_and_backward(drafter, target, batch, cfg.vocab_chunk, False)
+    loss, micro = tr.loss_and_backward(drafter, target, batch, cfg.loss_chunk, False)
     assert micro == 1
     whole = {name: q.grad.clone() for name, q in drafter.named_parameters()}
     assert all(q.grad is None for q in target.parameters())     # nothing reaches the frozen target
     drafter.zero_grad()
     real, calls = tr.batch_loss_sum, []
 
-    def stingy(drafter_, target_, part, chunk, amp):            # no room for more than one sequence of two anchors
+    def stingy(drafter_, target_, part, chunk, amp, checkpoint=True):   # one sequence of two anchors at most
         calls.append((part.ids.shape[0], part.anchors.shape[1]))
         if part.ids.shape[0] > 1 or part.anchors.shape[1] > 2:
             raise RuntimeError("CUDA out of memory (simulated)")
-        return real(drafter_, target_, part, chunk, amp)
+        return real(drafter_, target_, part, chunk, amp, checkpoint)
 
     monkeypatch.setattr(tr, "batch_loss_sum", stingy)
-    split_loss, micro = tr.loss_and_backward(drafter, target, batch, cfg.vocab_chunk, False)
+    split_loss, micro = tr.loss_and_backward(drafter, target, batch, cfg.loss_chunk, False)
     assert micro > 4 and calls[0] == (4, batch.anchors.shape[1])
     assert split_loss == pytest.approx(loss, rel=1e-5)
     for name, q in drafter.named_parameters():
         torch.testing.assert_close(q.grad, whole[name], rtol=1e-4, atol=1e-6, msg=name)
 
-    def never(*args):
+    def never(*args, **kwargs):
         raise ValueError("another error is not retried")
 
     monkeypatch.setattr(tr, "batch_loss_sum", never)
     with pytest.raises(ValueError):
-        tr.loss_and_backward(drafter, target, batch, cfg.vocab_chunk, False)
+        tr.loss_and_backward(drafter, target, batch, cfg.loss_chunk, False)
 
 
 def test_a_bfloat16_target_under_autocast_gives_the_float32_loss_up_to_rounding(tiny, tmp_path):
@@ -202,8 +241,8 @@ def test_a_bfloat16_target_under_autocast_gives_the_float32_loss_up_to_rounding(
     examples = _examples(3, seed=9)
     batch = tr.make_batch(examples, cfg, pad_id=0, seed=2)
     weight = float(batch.weights.sum())
-    plain = float(tr.batch_loss_sum(drafter, target, batch, cfg.vocab_chunk, False).detach()) / weight
-    loss, micro = tr.loss_and_backward(drafter, half, batch, cfg.vocab_chunk, True)
+    plain = float(tr.batch_loss_sum(drafter, target, batch, cfg.loss_chunk, False).detach()) / weight
+    loss, micro = tr.loss_and_backward(drafter, half, batch, cfg.loss_chunk, True)
     assert micro == 1 and loss == pytest.approx(plain, rel=1e-2)
     assert all(q.grad is not None and bool(torch.isfinite(q.grad).all()) for q in drafter.parameters())
     assert all(q.dtype == torch.float32 for q in drafter.parameters()) and all(q.grad is None for q in half.parameters())
@@ -213,3 +252,25 @@ def test_a_bfloat16_target_under_autocast_gives_the_float32_loss_up_to_rounding(
     full = all_anchor_drafts(drafter.eval(), target, prompt, response)
     low = all_anchor_drafts(randomized(target, tokenizer).to(torch.bfloat16), half, prompt, response)
     assert low.shape == full.shape and float((low == full).float().mean()) > 0.8
+
+
+def test_a_checkpointed_training_step_is_the_plain_step(tiny):
+    """train_step with the drafter's layers recomputed in the backward pass gives the plain step's loss, gradients
+    and new weights (the trainer's default; checkpointing changes memory, not mathematics)."""
+    target, tokenizer = tiny
+    batch = tr.make_batch(_examples(4, seed=11), _cfg(), pad_id=0, seed=6)
+    after = {}
+    for flag in (False, True):
+        cfg = _cfg(checkpoint_layers=flag, lr=1e-3)
+        drafter = randomized(target, tokenizer).train()
+        optimizer = tr.make_optimizer(drafter, cfg)
+        loss, micro = tr.train_step(drafter, target, batch, optimizer, cfg, False)
+        after[flag] = (loss, micro, {n: q.detach().clone() for n, q in drafter.named_parameters()},
+                       {n: q.grad.clone() for n, q in drafter.named_parameters()})
+    assert after[True][0] == pytest.approx(after[False][0], rel=1e-6) and after[True][1] == after[False][1] == 1
+    for name, value in after[False][3].items():
+        torch.testing.assert_close(after[True][3][name], value, rtol=1e-5, atol=1e-7, msg=name)
+    for name, value in after[False][2].items():
+        torch.testing.assert_close(after[True][2][name], value, rtol=1e-5, atol=1e-7, msg=name)
+    assert any((after[False][2][n] - randomized(target, tokenizer).state_dict()[n]).abs().max() > 0 for n in after[False][2])
+

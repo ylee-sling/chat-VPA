@@ -288,3 +288,40 @@ def test_the_mask_token_is_found_by_name_where_the_tokenizer_registers_none(tiny
     bare.mask_token = None                                  # as a released tokenizer may be: <mask> is only a token
     assert bare.mask_token_id is None
     assert spec_for(target, bare, **SHAPE) == spec_for(target, tokenizer, **SHAPE)
+
+
+def test_recomputed_layers_give_the_same_states_and_gradients_and_keep_far_less(tiny):
+    """hidden(checkpoint=True), the trainer's path: each layer, with its own keys and values of the context, is
+    computed again in the backward pass. The states and every gradient are the plain path's; what autograd keeps
+    outside the recomputed layers is a small part of what the plain path keeps."""
+    _, drafter, _, valid, features, anchors, embeddings = _case(tiny)
+    drafter.train()
+    weights = torch.randn(2, 4, drafter.spec.block_size, drafter.spec.hidden_size,
+                          generator=torch.Generator().manual_seed(4))
+    parameters = {q.untyped_storage().data_ptr() for q in drafter.parameters()}
+
+    def run(checkpoint: bool):
+        drafter.zero_grad(set_to_none=True)
+        kept: dict[int, int] = {}
+
+        def pack(tensor: torch.Tensor) -> torch.Tensor:
+            storage = tensor.untyped_storage()
+            if storage.data_ptr() not in parameters:
+                kept[storage.data_ptr()] = storage.nbytes()
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            out = drafter.hidden(features, embeddings, anchors, valid, checkpoint=checkpoint)
+        (out * weights).sum().backward()
+        return out.detach(), {n: q.grad.clone() for n, q in drafter.named_parameters()}, sum(kept.values())
+
+    plain, plain_grads, plain_kept = run(False)
+    again, grads, kept = run(True)
+    torch.testing.assert_close(again, plain, rtol=1e-6, atol=1e-7)
+    assert set(grads) == set(plain_grads)
+    for name, value in plain_grads.items():
+        torch.testing.assert_close(grads[name], value, rtol=1e-5, atol=1e-7, msg=name)
+    assert kept < plain_kept / 4, (kept, plain_kept)
+    with torch.no_grad():                                   # without gradients there is nothing to recompute
+        torch.testing.assert_close(drafter.hidden(features, embeddings, anchors, valid, checkpoint=True), plain,
+                                   rtol=1e-6, atol=1e-7)

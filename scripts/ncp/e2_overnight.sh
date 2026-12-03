@@ -26,7 +26,9 @@
 #   * the prompts (chat_vpa.e2_data prompts): the training mix, the held-out set, the sealed test set;
 #   * the E2 tests in this environment (about a minute, CPU). A failure stops here, before the GPU is used.
 # Stage 0 (chat_vpa.e2_stage0; about 20 minutes): exit status 3 is a failed gate. The script then writes
-#   runs/e2/KILLED with the failed gates, logs it, and ends without starting Stage 1.
+#   runs/e2/KILLED with the failed gates, logs it, and ends without starting Stage 1. Launched again, it starts
+#   clean: KILLED and the last page go, a Stage 0 that did not clear the gate is moved to
+#   runs/e2/stage0-attempts/<time>/ and runs again whole, and the setup reuses the downloads and the prompts.
 # Stage 1, each part skipped once done:
 #   heldout   the held-out rollouts                      dev      the development continuations, only if E1's table
 #   rollouts  the training rollouts, ROLLOUT_HOURS,               is missing
@@ -185,13 +187,27 @@ setup() {
   log "setup finished"
 }
 
+clear_last() {
+  # What a previous launch left that this one replaces: the kill marker and the page (derived; written again at the
+  # end), and a Stage 0 that did not clear the gate (kept, not deleted, under stage0-attempts/).
+  rm -f "$OUT/KILLED" "$OUT/report.md" "$OUT/report.json"
+  if [[ -f "$OUT/stage0/stage0.json" && ! -f "$OUT/stage0/.done" ]]; then
+    local kept
+    kept="$OUT/stage0-attempts/$(date -r "$OUT/stage0/stage0.json" +%Y%m%d-%H%M%S)"
+    mkdir -p "$kept"
+    mv "$OUT/stage0/stage0.json" "$kept/"
+    if [[ -f "$OUT/stage0/stage0.md" ]]; then mv "$OUT/stage0/stage0.md" "$kept/"; fi
+    log "the last Stage 0 did not clear the gate: kept in ${kept#"$ROOT"/}, Stage 0 runs again"
+  fi
+}
+
 stage0() {
   # "|| die" throughout: called as "stage0 || status=$?", bash ignores set -e inside this function.
   check_python || die "the Python environment check failed"
   check_gpu_free
   [[ -f "$PROMPTS/manifest.json" ]] || die "no prompts yet: bash scripts/ncp/e2_overnight.sh setup"
   [[ -f "$OUT/started" ]] || date +%s > "$OUT/started"
-  rm -f "$OUT/KILLED"
+  clear_last
   if [[ -f "$OUT/stage0/.done" ]]; then log "done already: Stage 0 cleared the gate"; return 0; fi
   mkdir -p "$OUT/stage0"
   local dry=() status=0
@@ -323,6 +339,7 @@ case "$ACTION" in
     if tmux has-session -t "=$SESSION" 2>/dev/null; then die "tmux session '$SESSION' already exists (tmux attach -t '=$SESSION')"; fi
     check_gpu_free
     mkdir -p "$OUT"
+    clear_last
     setup 2>&1 | tee -a "$LOG" || die "the setup failed (see above): nothing was started"
     start_tmux "$SESSION" "$LOG" "bash scripts/ncp/e2_overnight.sh run"
     echo "  page:   bash scripts/ncp/e2_overnight.sh show" ;;

@@ -31,7 +31,7 @@ from chat_vpa.e2_count import all_anchor_drafts, hits_table, walk  # noqa: E402
 from chat_vpa.e2_drafter import load_drafter  # noqa: E402
 
 SHAPE = ["block_size=6", "num_layers=2", "num_heads=4", "taps=3", "max_tokens=400", "max_sequences=6", "max_anchors=12",
-         "pool=12", "vocab_chunk=64", "eval_every=60", "eval_examples=6", "eval_batches=2", "save_every=40",
+         "pool=12", "loss_chunk=64", "eval_every=60", "eval_examples=6", "eval_batches=2", "save_every=40",
          "warmup_steps=10", "lr=3e-3", "probe_steps=8"]
 CPU = ["--device", "cpu", "--dtype", "fp32"]
 
@@ -154,10 +154,13 @@ def test_the_count_is_the_decoding_loop_and_every_arm_is_the_models_own_text(wor
             assert record["tokens"] == alone["tokens"]               # lossless
             assert record["target_passes"] - 1 == len(steps)          # a cycle is one pass of the target ...
             assert record["drafter_passes"] == sum(limit > 0 for _, limit, _ in steps)    # ... and one of the drafter
+            assert record["anchors"] == [j for j, _, _ in steps]     # each cycle's anchor, as the walk has it
             if g == 5:
                 tokens, cycles = tokens + len(alone["tokens"]) - 1, cycles + len(steps)
         oracle = e2_decode.decode_e2(model, assistant, ids, 5, 28, reference=alone["tokens"])
         assert oracle["tokens"] == alone["tokens"] and oracle["target_passes"] <= 2 + (len(alone["tokens"]) - 1) // 6 + 1
+        everything = walk([5] * (len(alone["tokens"]) - 1), len(alone["tokens"]), 5, 28)
+        assert oracle["anchors"] == [j for j, _, _ in everything]  # the oracle's cycles accept every draft
         assert assistant.replay is None
     assert tokens / cycles == pytest.approx(s["g"]["5"]["tokens_per_cycle"])
     with pytest.raises(ValueError):
@@ -202,10 +205,22 @@ def test_stage0_runs_dry_and_its_exit_status_is_the_gate(world, capsys):
     costs = table["cycle_cost"]["5"]
     assert costs["untrained"]["tokens_per_cycle"] == pytest.approx(1.0)     # nothing of an untrained draft is accepted
     assert costs["oracle"]["tokens_per_cycle"] > 4 and costs["cost"] == max(costs["untrained"]["cost"], costs["oracle"]["cost"])
-    assert result["training_probe"]["batches"][0]["step_seconds"] > 0 and table["latency_ms"]["drafter_call"] > 0
-    assert result["gates_set_by_hand"] == {"cycle_cost": 50.0}
+    assert table["latency_ms"]["drafter_call"] > 0 and result["gates_set_by_hand"] == {"cycle_cost": 50.0}
+    probe = result["training_probe"]
+    # SHAPE: max_tokens 400, max_sequences 6, max_anchors 12, B = 6; the anchors are drawn after the first sixth.
+    assert [(b["name"], b["sequences"], b["length"], b["anchors"], b["slots"]) for b in probe["batches"]] == [
+        ("most slots", 6, 66, 12, 432), ("long pair", 2, 200, 12, 144), ("longest", 1, 400, 12, 72),
+        ("typical", 1, 400, 12, 72)]
+    assert all(b["step_seconds"] > 0 and b["micro_batches"] == 1 for b in probe["batches"]) and probe["micro_batches"] == 1
+    assert probe["checkpoint_layers"] is True and probe["loss_chunk"] == 64 and set(probe["predicted_steps"]) == {
+        "most slots", "typical"}
+    parts = table["partings"]                              # float32: no arm parts from ar
+    assert set(parts) == {"e2-5", "e2-5-oracle"} and all(r["identical"] == r["prompts"] == 3 for r in parts.values())
+    assert parts["e2-5"]["tokens_per_cycle_before"] == pytest.approx(1.0) and parts["e2-5"]["cycles_after"] == 0
+    assert parts["e2-5-oracle"]["tokens_per_cycle_before"] == pytest.approx(costs["oracle"]["tokens_per_cycle"], rel=0.2)
     text = capsys.readouterr().out
-    assert "Stage 0 clears the gate" in text and "Not the registered gates" in text
+    assert "Stage 0 clears the gate" in text and "Not the registered gates" in text and "| most slots | 6 x 66 |" in text
+    assert "Partings from `ar`" in text and "`e2-5-oracle` 3 of 3" in text
     assert e2_stage0.main([*base, "--out", str(world / "s0-strict"), "--gate-cycle-cost", "0.01"]) == 3
     assert "FAILS the gate" in capsys.readouterr().out and (world / "s0-strict/stage0.md").exists()
     with pytest.raises(SystemExit, match="no CUDA device"):
@@ -231,8 +246,9 @@ def test_cycle_costs_and_gates_against_hand_made_records():
         fp32 = {"error": "out of GPU memory"} if error else {"e2_exact": {"identical": identical, "of": 24}}
         return {"bf16": {"cycle_cost": {"15": {"cost": cost}}, "peak_memory_gib": decode}, "fp32": fp32}
 
-    def verdict(*args, probe=18.0, dry=False, **kwargs):
-        return [g["holds"] for g in e2_stage0.gates(tables(*args, **kwargs), {"peak_memory_gib": probe}, 16, dry)]
+    def verdict(*args, probe=18.0, dry=False, micro=1, **kwargs):
+        reading = {"peak_memory_gib": probe, "micro_batches": micro}
+        return [g["holds"] for g in e2_stage0.gates(tables(*args, **kwargs), reading, 16, dry)]
 
     assert verdict() == [True, True, True, True]
     assert verdict(cost=1.75) == [True, True, True, True] and verdict(cost=1.76) == [True, True, False, True]
@@ -241,5 +257,31 @@ def test_cycle_costs_and_gates_against_hand_made_records():
     assert verdict(error=True) == [True, True, True, False]                  # a float32 table that cannot run
     assert verdict(probe=None) == [True, False, True, True]                  # not measured is not passed
     assert verdict(probe=None, dry=True) == [True, True, True, True]         # except memory in a dry run
+    assert verdict(micro=2) == [True, False, True, True]                     # a batch that was halved fails K0-2
+    assert verdict(probe=21.5, micro=1) == [True, True, True, True]
+    halved = e2_stage0.gates(tables(), {"peak_memory_gib": 12.0, "micro_batches": 4}, 16, False)[1]
+    assert not halved["holds"] and "halves" in halved["note"] and "every batch whole" in halved["what"]
     assert [g["holds"] for g in e2_stage0.gates({"bf16": {}, "fp32": {}}, None, 16, False)] == [False] * 4
     assert e2_stage0.GATES == {"decode_peak_gib": 20.0, "train_peak_gib": 21.5, "cycle_cost": 1.75}
+
+
+def test_partings_against_hand_made_records():
+    """Where each arm first parts from ar, and the oracle's tokens per cycle of the cycles before and after it."""
+    ar = {"arm": "ar", "id": "p", "tokens": list(range(20))}
+    same = {"arm": "e2-3", "id": "p", "tokens": list(range(20)), "anchors": [0, 1, 5, 9, 13, 17]}
+    # The oracle keeps 4 tokens a cycle until a cycle at anchor 8 meets the parting at new token 10 (the target chose
+    # 99 there, not the reference's 10), then one token a cycle: anchors 0, 4, 8 | 10, 11, ..., 18.
+    parted = list(range(10)) + [99] + [100 + i for i in range(9)]
+    oracle = {"arm": "e2-3-oracle", "id": "p", "tokens": parted, "anchors": [0, 4, 8, *range(10, 19)]}
+    longer = {"arm": "e2-7", "id": "p", "tokens": [*range(20), 7], "anchors": [0, 8, 16]}
+    reading = e2_stage0.partings([ar, same, oracle, longer])
+    assert list(reading) == ["e2-3", "e2-3-oracle", "e2-7"]
+    assert reading["e2-3"] == {"prompts": 1, "identical": 1, "first_parting_median": None,
+                               "tokens_per_cycle_before": 19 / 6, "tokens_per_cycle_after": None,
+                               "cycles_before": 6, "cycles_after": 0}
+    o = reading["e2-3-oracle"]
+    assert o["identical"] == 0 and o["first_parting_median"] == 10
+    assert o["cycles_before"] == 3 and o["tokens_per_cycle_before"] == pytest.approx((4 + 4 + 2) / 3)
+    assert o["cycles_after"] == 9 and o["tokens_per_cycle_after"] == pytest.approx(1.0)
+    assert reading["e2-7"]["first_parting_median"] == 20 and reading["e2-7"]["identical"] == 0   # one token longer
+

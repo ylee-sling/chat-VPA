@@ -18,13 +18,22 @@ One step (DFlash's recipe, arXiv:2602.06036, Section 3.3 and Appendix A.1, on th
     3. All blocks of the batch run through the drafter in one pass. Slot k is scored against the rollout's token
        at p + k, which is the target's own greedy choice there, with weight exp(-(k - 1) / gamma) (gamma = 7 at
        B = 16); slots past the response's end have no weight. The loss is the weighted mean cross-entropy under
-       the target's frozen output layer and soft cap, computed over chunks of slots whose logits are rebuilt in
-       the backward pass, so the vocabulary-wide logits of a batch never exist at once.
-    4. AdamW, a linear warm-up, a cosine decay, gradient clipping at 1.
+       the target's frozen output layer and soft cap (``weighted_cross_entropy``).
+    4. AdamW, a linear warm-up, a cosine decay, gradient clipping at 1 (``train_step``, which Stage 0's probe runs
+       too).
 
 Only the drafter is trained (its context projection, its layers, its final norm, its mask vector). The target is
 frozen and nothing is written into it; in bfloat16 its pass and the drafter's run under autocast, and the drafter's
 weights stay float32.
+
+Memory (Stage 0's K0-2; docs/e2.md, Section 6.1), without changing what is computed:
+
+    * the drafter's layers are checkpointed (``checkpoint_layers``): each keeps only its input for the backward
+      pass and is computed again there (``KVBlockDrafter.hidden``);
+    * the loss runs over chunks of ``loss_chunk`` slots and keeps nothing of a chunk's logits over the 262,144-token
+      vocabulary: its backward pass computes them again, chunk by chunk, in place (``CappedCrossEntropy``). A
+      chunk then needs 8.2 bytes per logit at its peak (1.0 GiB at 512 slots), where autograd's checkpoint of the
+      same chunk needed 16.0 (*measured* on the CPU, 4 December 2026; docs/e2.md, Section 6.1).
 
 Bounded by time (``--hours``): the run evaluates at step 0, times its first steps, and then fixes its number of
 steps so that training, evaluations and checkpoints end inside the budget; the schedule's warm-up is a fixed number
@@ -52,14 +61,13 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
-from torch.utils.checkpoint import checkpoint
 
-from chat_vpa.e2_drafter import KVBlockDrafter, block_logits, build_drafter, save_drafter, spec_for, tap_features
+from chat_vpa.e2_drafter import KVBlockDrafter, build_drafter, save_drafter, spec_for, tap_features
 
-__all__ = ["Batch", "TrainConfig", "epoch_batches", "learning_rate", "loss_and_backward", "make_batch", "plan_steps",
-           "prepare", "slot_weights", "weighted_cross_entropy"]
+__all__ = ["Batch", "CappedCrossEntropy", "TrainConfig", "epoch_batches", "learning_rate", "loss_and_backward",
+           "make_batch", "make_optimizer", "plan_steps", "prepare", "slot_weights", "train_step",
+           "weighted_cross_entropy"]
 
 
 @dataclass
@@ -81,7 +89,8 @@ class TrainConfig:
     max_sequences: int = 8
     max_anchors: int = 96             # per sequence
     pool: int = 64                    # sequences sorted by length together
-    vocab_chunk: int = 1024
+    loss_chunk: int = 512             # slots per chunk of the loss (its logits exist one chunk at a time)
+    checkpoint_layers: bool = True    # each drafter layer is computed again in the backward pass (memory only)
     eval_every: int = 500
     eval_examples: int = 64
     eval_batches: int = 8
@@ -100,7 +109,12 @@ class TrainConfig:
             key, _, value = pair.partition("=")
             if key not in kinds or not value:
                 raise SystemExit(f"--set takes KEY=VALUE for a field of TrainConfig, not {pair!r}")
-            setattr(cfg, key, kinds[key](float(value)) if kinds[key] is int else kinds[key](value))
+            if kinds[key] is bool:
+                if value.lower() not in ("0", "1", "false", "true"):
+                    raise SystemExit(f"{key} takes 0, 1, false or true, not {value!r}")
+                setattr(cfg, key, value.lower() in ("1", "true"))
+            else:
+                setattr(cfg, key, kinds[key](float(value)) if kinds[key] is int else kinds[key](value))
         return cfg
 
 
@@ -218,35 +232,93 @@ def make_batch(examples: Sequence[dict[str, Any]], cfg: TrainConfig, pad_id: int
     return Batch(ids.to(device), valid.to(device), anchors.to(device), targets.to(device), weights.to(device))
 
 
-def _chunk_loss(rows: Tensor, head_weight: Tensor, targets: Tensor, weights: Tensor, softcap: float | None) -> Tensor:
-    logits = block_logits(rows, head_weight).float()            # the product may be bfloat16; the rest is float32
-    if softcap is not None:
-        logits = torch.tanh(logits / softcap) * softcap
-    return (F.cross_entropy(logits, targets, reduction="none") * weights).sum()
+def _wide(head_weight: Tensor) -> torch.dtype:
+    """The loss's precision: float32, or the output layer's if it is wider (float64 in the tests)."""
+    return torch.promote_types(head_weight.dtype, torch.float32)
+
+
+def _logits(rows: Tensor, head_weight: Tensor) -> Tensor:
+    """``rows @ head_weight.T`` ``[n, V]`` in the loss's precision: the product in the output layer's own precision
+    with autocast off, so that the forward and the backward pass compute the same numbers."""
+    with torch.autocast(device_type=rows.device.type, enabled=False):
+        return (rows.to(head_weight.dtype) @ head_weight.T).to(_wide(head_weight))
+
+
+class CappedCrossEntropy(torch.autograd.Function):
+    """sum_i w_i (logsumexp_v s_iv - s_i,y_i) with s = c tanh(z / c) and z = rows W^T: the weighted cross-entropy
+    under the target's output layer W and soft cap c (none: s = z), chunk by chunk, in float32 (float64 if W is).
+    It keeps for the backward pass only its inputs and each slot's logsumexp; the backward pass computes each
+    chunk's logits again, in place:
+
+        ds / dz = 1 - tanh(z / c)^2,  d loss / d s = w (softmax(s) - onehot(y)),  d loss / d rows = (d loss / d z) W
+
+    W and the weights are constants (the target is frozen)."""
+
+    @staticmethod
+    def forward(ctx: Any, rows: Tensor, head_weight: Tensor, targets: Tensor, weights: Tensor,
+                softcap: float | None, chunk: int) -> Tensor:
+        wide = _wide(head_weight)
+        total = torch.zeros((), dtype=wide, device=rows.device)
+        lse = torch.empty(rows.shape[0], dtype=wide, device=rows.device)
+        for s in range(0, rows.shape[0], chunk):
+            part = slice(s, s + chunk)
+            logits = _logits(rows[part], head_weight)
+            if softcap is not None:
+                logits.div_(softcap).tanh_().mul_(softcap)
+            picked = logits.gather(1, targets[part, None])[:, 0]
+            peak = logits.amax(dim=1)
+            lse[part] = logits.sub_(peak[:, None]).exp_().sum(dim=1).log_().add_(peak)
+            total += ((lse[part] - picked) * weights[part].to(wide)).sum()
+            del logits
+        ctx.save_for_backward(rows, head_weight, targets, weights, lse)
+        ctx.softcap, ctx.chunk = softcap, chunk
+        return total
+
+    @staticmethod
+    def backward(ctx: Any, grad_total: Tensor) -> tuple[Tensor | None, ...]:
+        rows, head_weight, targets, weights, lse = ctx.saved_tensors
+        softcap, chunk = ctx.softcap, ctx.chunk
+        grad_rows = torch.empty_like(rows)
+        for s in range(0, rows.shape[0], chunk):
+            part = slice(s, s + chunk)
+            logits = _logits(rows[part], head_weight)
+            slope = None
+            if softcap is not None:
+                slope = logits.div_(softcap).tanh_()               # tanh(z / c), in the logits' buffer
+                logits = slope.mul(softcap)                        # s = c tanh(z / c)
+                slope.mul_(slope).neg_().add_(1.0)                 # ds / dz = 1 - tanh(z / c)^2
+            probs = logits.sub_(lse[part, None]).exp_()            # softmax(s)
+            probs.scatter_add_(1, targets[part, None], probs.new_full((probs.shape[0], 1), -1.0))
+            probs.mul_((weights[part].to(probs.dtype) * grad_total)[:, None])
+            if slope is not None:
+                probs.mul_(slope)
+                del slope
+            with torch.autocast(device_type=rows.device.type, enabled=False):
+                grad_rows[part] = (probs.to(head_weight.dtype) @ head_weight).to(rows.dtype)
+            del probs, logits
+        return grad_rows, None, None, None, None, None
 
 
 def weighted_cross_entropy(rows: Tensor, head_weight: Tensor, targets: Tensor, weights: Tensor, softcap: float | None,
                            chunk: int) -> Tensor:
     """Sum over slots of weight times the cross-entropy of the slot's target under the target's output layer on
-    ``rows`` ``[n, d]``, chunk by chunk; with gradients, each chunk's logits are rebuilt in the backward pass."""
-    total = rows.new_zeros((), dtype=torch.float32)
-    for s in range(0, rows.shape[0], chunk):
-        part = (rows[s:s + chunk], head_weight, targets[s:s + chunk], weights[s:s + chunk])
-        if rows.requires_grad:
-            total = total + checkpoint(_chunk_loss, *part, softcap, use_reentrant=False)
-        else:
-            total = total + _chunk_loss(*part, softcap)
-    return total
+    ``rows`` ``[n, d]`` (``CappedCrossEntropy``): ``chunk`` slots' logits exist at a time, and none is kept for the
+    backward pass."""
+    if head_weight.requires_grad or weights.requires_grad:
+        raise ValueError("the output layer and the slots' weights are constants here: the target is frozen")
+    return CappedCrossEntropy.apply(rows, head_weight, targets, weights, softcap, int(chunk))
 
 
-def batch_loss_sum(drafter: KVBlockDrafter, target: Any, batch: Batch, chunk: int, amp: bool) -> Tensor:
-    """The batch's weighted cross-entropy, summed (not yet divided by the weights' sum)."""
+def batch_loss_sum(drafter: KVBlockDrafter, target: Any, batch: Batch, chunk: int, amp: bool, checkpoint: bool = True
+                   ) -> Tensor:
+    """The batch's weighted cross-entropy, summed (not yet divided by the weights' sum). ``checkpoint``: the
+    drafter's layers are computed again in the backward pass (``KVBlockDrafter.hidden``)."""
     features = tap_features(target, batch.ids, batch.valid.long(), drafter.spec.taps)
     with torch.no_grad():
         embeddings = target.get_input_embeddings()(batch.ids.gather(1, batch.anchors))
     head = target.get_output_embeddings().weight.detach()       # frozen: no gradient reaches the target
     with torch.autocast(device_type=features.device.type, dtype=torch.bfloat16, enabled=amp):
-        hidden = drafter.hidden(features, embeddings, batch.anchors, batch.valid)[:, :, 1:]
+        hidden = drafter.hidden(features, embeddings, batch.anchors, batch.valid, checkpoint=checkpoint)[:, :, 1:]
         scored = batch.weights > 0
         return weighted_cross_entropy(hidden[scored], head, batch.targets[scored], batch.weights[scored],
                                       drafter.spec.softcap, chunk)
@@ -257,13 +329,14 @@ def _is_out_of_memory(error: BaseException) -> bool:
 
 
 def loss_and_backward(drafter: KVBlockDrafter, target: Any, batch: Batch, chunk: int, amp: bool,
-                      total_weight: float | None = None, depth: int = 0) -> tuple[float, int]:
+                      total_weight: float | None = None, depth: int = 0, *, checkpoint: bool = True
+                      ) -> tuple[float, int]:
     """Backward of the batch's loss (the weighted mean cross-entropy); returns the loss and how many micro-batches
     it took. Out of memory, the batch is run as two halves (of its sequences, or of a single sequence's anchors)
     with the whole batch's weight as the divisor, so the gradients add up to the batch's."""
     total = float(batch.weights.sum()) if total_weight is None else total_weight
     try:
-        loss = batch_loss_sum(drafter, target, batch, chunk, amp) / total
+        loss = batch_loss_sum(drafter, target, batch, chunk, amp, checkpoint) / total
         loss.backward()
         return float(loss.detach()), 1
     except Exception as error:  # noqa: BLE001 - only out-of-memory is retried
@@ -281,8 +354,27 @@ def loss_and_backward(drafter: KVBlockDrafter, target: Any, batch: Batch, chunk:
     loss, micro = 0.0, 0
     for half in halves:
         if float(half.weights.sum()) > 0:
-            part, count = loss_and_backward(drafter, target, half, chunk, amp, total, depth + 1)
+            part, count = loss_and_backward(drafter, target, half, chunk, amp, total, depth + 1, checkpoint=checkpoint)
             loss, micro = loss + part, micro + count
+    return loss, micro
+
+
+def make_optimizer(drafter: KVBlockDrafter, cfg: TrainConfig) -> torch.optim.Optimizer:
+    """AdamW with weight decay on the matrices and none on the norms and the mask vector."""
+    decay = [q for q in drafter.parameters() if q.ndim >= 2]
+    plain = [q for q in drafter.parameters() if q.ndim < 2]
+    return torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay},
+                              {"params": plain, "weight_decay": 0.0}], lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
+
+
+def train_step(drafter: KVBlockDrafter, target: Any, batch: Batch, optimizer: torch.optim.Optimizer, cfg: TrainConfig,
+               amp: bool) -> tuple[float, int]:
+    """One optimiser step on ``batch``: the loss and its gradients (micro-batches only out of memory), clipping,
+    AdamW. The trainer's step, and the one Stage 0's probe measures."""
+    optimizer.zero_grad(set_to_none=True)
+    loss, micro = loss_and_backward(drafter, target, batch, cfg.loss_chunk, amp, checkpoint=cfg.checkpoint_layers)
+    torch.nn.utils.clip_grad_norm_(drafter.parameters(), cfg.grad_clip)
+    optimizer.step()
     return loss, micro
 
 
@@ -312,7 +404,7 @@ def evaluate(drafter: KVBlockDrafter, target: Any, sets: dict[str, tuple[list[di
             out[name] = {"prompts": s["prompts"], "slot_agreement": [round(a, 4) for a in s["slot_agreement"][:4] if a is not None],
                          **{f"tokens_per_cycle_g{g}": round(s["g"][str(g)]["tokens_per_cycle"], 4) for g in gs}}
     if loss_batches:
-        total = sum(float(batch_loss_sum(drafter, target, b, cfg.vocab_chunk, amp)) for b in loss_batches)
+        total = sum(float(batch_loss_sum(drafter, target, b, cfg.loss_chunk, amp)) for b in loss_batches)
         out["heldout_loss"] = round(total / sum(float(b.weights.sum()) for b in loss_batches), 4)
     return out
 
@@ -409,10 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = spec_for(target, tokenizer, taps=cfg.taps, num_layers=cfg.num_layers, num_heads=cfg.num_heads,
                     block_size=cfg.block_size, intermediate_size=cfg.intermediate_size)
     drafter = build_drafter(target, spec, cfg.seed).to(device)
-    decay = [q for q in drafter.parameters() if q.ndim >= 2]
-    plain = [q for q in drafter.parameters() if q.ndim < 2]
-    optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay},
-                                   {"params": plain, "weight_decay": 0.0}], lr=cfg.lr, betas=(cfg.beta1, cfg.beta2))
+    optimizer = make_optimizer(drafter, cfg)
     step, history, evaluations, timing = 0, [], [], {}
     if payload is not None:
         drafter.load_state_dict(payload["state"])
@@ -472,10 +561,7 @@ def main(argv: list[str] | None = None) -> int:
         for group in optimizer.param_groups:
             group["lr"] = learning_rate(step, cfg) if planned or step < cfg.warmup_steps else cfg.lr
         batch = make_batch([examples[i] for i in plan.get(step)], cfg, pad_id, cfg.seed * 7_919 + step, device)
-        optimizer.zero_grad(set_to_none=True)
-        loss, micro = loss_and_backward(drafter, target, batch, cfg.vocab_chunk, amp)
-        torch.nn.utils.clip_grad_norm_(drafter.parameters(), cfg.grad_clip)
-        optimizer.step()
+        loss, micro = train_step(drafter, target, batch, optimizer, cfg, amp)
         micro_steps += micro > 1
         visits += int(batch.ids.shape[0])
         step += 1
