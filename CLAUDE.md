@@ -83,8 +83,16 @@ confirm the speed reading, with Google's drafter at 1.074 accepted drafts per ro
 elimination, and the fix is deferred to a deployed-target QAT arm in the mobile stage. R8 is measured (Section
 11.21): every arm of B1's table is exact; B1 at G = 8 decodes 1.069 [1.038, 1.104] times the model alone but 0.737
 [0.727, 0.747] of A1's rate (it costs clearly), its cycle 2.74 steps of the model alone against A1's 1.29. Section
-12 stays frozen without B1. The author launched the protocol run on 2 December 2026, 14:32 KST (about 27 hours,
-predicted). Next: `bash scripts/ncp/e1_protocol.sh show`, read by X1 to X5.** E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
+12 stays frozen without B1. The protocol run (launched on 2 December 2026, 14:32 KST) finished and is read by X1
+to X5 with no deviation (3 December 2026; Section 12.7). In float32 every arm is exact on IFEval (541 prompts on
+the L4, 55 on the CPU), and every drafter pays over the model alone in every table (the fastest: A1 in vLLM, 1.778
+[1.745, 1.813]). The development ranking does not carry over: A2 costs clearly against A1 on the L4 and in vLLM
+(0.942, 0.931, 0.989) and is undecided on the CPU; A3-0 is undecided against A1 on the L4 in float32 (1.010 [0.999,
+1.019]), pays in bfloat16 (1.026) and costs on the CPU (0.942). A cycle costs what it cost in development; the
+trained drafters lost more of their accepted tokens (11 to 21% against A1's 5 to 13%, computed). Nothing
+registered is left for the server's GPU, and `bash scripts/ncp/e1_backup.sh` packs the runs to copy off. Next: P1
+(the laptop) and the mobile stage's registration.**
+E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
 where it and the preprint disagree. The code on `main` is text-VPA's verified Stage 0 code (`docs/provenance.md`).
 The first experiment is E0 (preprint Sec. 6.2), developed on branch `e0`: the Block-DFM core, its tests, the rollout
@@ -146,6 +154,7 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e1_gap.py` | | the gap between the simulation and the engine (`docs/e1.md`, Section 11.18): `Convention` (`transformers`, `lt`: the query at q - 1 and W sliding keys, as LiteRT-LM's loop; `lt+kv`: and the target's cache in 8 bits with the file's scales), installed as a pre-hook on the drafter's text model; `fold` (each query projection turned by one position through the query norm's weight); `calibrate` (e1_static's at a convention); `count` (the 19 counts of `PLAN`, compared as `PAIRS`); `engine` (LiteRT-LM's environment: one engine per prompt, the drafter's own counters read from the runtime's INFO log, rounds and accepted drafts from the rate and the decoded tokens); `read` (W1 to W4, and which folded copies are written); `recount` (Section 11.20: an engine run counted again by the runtime's rollback, T = n + R + A - D, each engine identified by its logged rate's six digits) |
 | `scripts/ncp/e1_gap.sh` | | the diagnosis in tmux (session e1-gap): fold, calibrate, count, decide, the folded copies through route (a) where W2 and W3 call for them, the engine's counters on Google's file, the control, the calibrated and the folded copies, the reading; `show`: what the author pastes back; `reread` and `show-reread` (Section 11.20: the engine runs counted again by the rollback, W1 to W4 over them) |
 | `scripts/ncp/e1_diagnose.sh` | | the diagnosis of route (a)'s engine test (Section 11.15): `e1_p3.sh selftest` in the foreground, then in one tmux session the engine on the copies `sym` and `noise` and `e1_step1.sh run-count-litert` (`show`: the self-test's reports, the engine's reading, the count) |
+| `scripts/ncp/e1_backup.sh` | | what the runs leave on the server, in one archive to copy off before it is stopped (`docs/e1.md`, Section 12.7): `plan` (what is kept and left out, the sizes, the free space), `pack` (in tmux) or `run`, `show`; everything under `runs/` but the downloads, the environments, the runtimes' homes and P3's copies of Google's file, with a sha256 for every file kept and every download, the checkout's commit and each environment's packages; no GPU, nothing deleted |
 | `docs/e1.md` | | the pre-registration of E1 (Step 0 confirmed and frozen, 25 November 2026): the question and the author's decisions, setup and preflight, Step 0's measurements and timing rules, reading rules R1 to R5, choices C1 to C11; Step 1 as a sketch with A3's design (D1 to D8, its oracle and break-even gates) and the prior work on block latents; what could not be tested off the server; Step 0's tables and their readings (Section 10); Step 1's draft registration, S1 to S14 with A3's D1 to D8 (Section 11); the protocol run's registration, a draft for the author (Section 12) |
 | `docs/e0.md` | Secs. 6.2, 6.4 | the pre-registration of E0: the checks before the run and their reading rules, the open choices C1 to C12, H1 to H3 verbatim, the table E0 fills, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |

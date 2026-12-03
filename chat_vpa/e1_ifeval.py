@@ -511,7 +511,12 @@ def render(r: dict[str, Any]) -> str:
         lines += [f"## {t['name']} ({where}; {t['prompts']} prompts x {t['max_new_tokens']} new tokens; reference "
                   f"`{t['reference']}`)", ""]
         if t["kind"] == "vllm":
-            lines.append(f"- Drift (S11): {t['drift']['reading']}.")
+            drift = t["drift"]
+            ratio = ""
+            if "ratio" in drift:
+                interval = {"point": drift["ratio"], "low": drift["low"], "high": drift["high"]}
+                ratio = f"`off-2` over `off-1` {_ci(interval)}, "
+            lines.append(f"- Drift (S11): {ratio}{drift['reading']}.")
         for arm, x in t["x1"].items():
             same = x.get("exact", x.get("same_tokens"))
             lines.append(f"- X1, {arm}: {same} of {x['of']} responses token-identical with `{t['reference']}`'s.")

@@ -331,6 +331,12 @@ def test_a_vllm_table_is_scored_against_off_1_and_read_behind_its_drift(tiny, pr
     assert not t["x4"]["against"]["a2-6"]["identical"]
     assert set(t["x2"]["r2"]) == {"a1", "a2"} and t["x2"]["r7"]["second"] == "a2-6"
     assert math.isfinite(t["x5"]["by_length"]["a1-6"]["longer"]["point"])
+    # off-2 decodes at off-1's rate on every prompt (by construction): exactly 1 in the drift and in both halves,
+    # and the drift's ratio is printed beside its reading
+    assert (t["drift"]["ratio"], t["drift"]["low"], t["drift"]["high"]) == pytest.approx((1.0, 1.0, 1.0))
+    assert all(t["x5"]["by_length"]["off-2"][h]["point"] == pytest.approx(1.0) for h in ("shorter", "longer"))
+    assert ("- Drift (S11): `off-2` over `off-1` 1.000 [1.000, 1.000], inside [0.98, 1.02]: R2 and R7 are read."
+            in (out / "protocol.md").read_text())
     capsys.readouterr()
 
 

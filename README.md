@@ -33,6 +33,13 @@ autoregressive teacher.
 > model's own greedy rollouts), is measured (28 November 2026; Section 11.11): exact in float32 wherever Google's is,
 > it decodes 1.536x faster than the model alone in PyTorch on the L4 in float32 (Google's: 1.451x) and pays over
 > Google's drafter clearly in every table, by 5.8% there and 8.9% in vLLM.
+>
+> **On IFEval**, the held-out workload of the protocol run (3 December 2026; `docs/e1.md`, Section 12.7), every
+> drafter still keeps the model's text token for token in PyTorch in float32, and every one decodes faster than the
+> model alone. But neither of ours beats Google's drafter there: A2, ahead on the development prompts, is slower
+> than it on the L4 and in vLLM (0.942x and 0.989x its rate), and A3-0, a drafter that drafts a block in one call,
+> ties it on the L4 in float32 (1.010x, undecided). All of these are measured on the server; none is a laptop's or a
+> phone's number.
 
 What exists today:
 
@@ -95,11 +102,15 @@ unchanged, yield 2.6 tokens per backbone pass on MBPP code), is trained on the c
 gate that the author set for timing it: 2.943 [2.860, 3.037] tokens per cycle at 16 tokens a block, against 2.3
 (counted). That is below the 3.5 and 3.7 it would need to match A2 and A3-0 (predicted). In its decoding loop,
 on the target's own weights, B1 is exact and decodes 1.069 times the model alone, but only 0.737 of the rate of
-Google's drafter (measured; Section 11.21): its cycle costs a pass of the whole backbone. The protocol run on
-IFEval, as a workload and a check of exactness, is registered and confirmed by the author (`docs/e1.md`, Section 12;
-`bash scripts/ncp/e1_protocol.sh`), and is running. Before any product claim the LiteRT-LM measurement runs on a
-physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then `bash
-scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
+Google's drafter (measured; Section 11.21): its cycle costs a pass of the whole backbone. The protocol run on IFEval,
+as a workload and a check of exactness (`docs/e1.md`, Section 12; `bash scripts/ncp/e1_protocol.sh`), ran on 2 and 3
+December 2026 and is read (Section 12.7). In PyTorch in float32 every drafter gives the model's own text on all 541
+prompts on the L4 (and the CPU's 55), and every drafter decodes faster than the model alone in every table. The
+trained drafters' lead does not hold there: on the L4 in float32 A2 decodes 1.27x the model alone, behind Google's
+drafter (1.35x), and A3-0 ties it (1.36x); Google's drafter in vLLM is the fastest arm, 1.78x (all measured). Nothing
+registered is left for the server's GPU (`bash scripts/ncp/e1_backup.sh` packs what the runs leave there). Before any
+product claim the LiteRT-LM measurement runs on a physical laptop. Step 0 itself (`bash scripts/ncp/e1_setup.sh`, then
+`bash scripts/ncp/e1_step0.sh`) measured the model alone and with Google's drafter in PyTorch, LiteRT-LM and vLLM, the
 ceiling that the cost of a pass sets for any drafter, and E0's checkpoints as verified block drafters.
 
 E0's record: its pre-registration, the checks before the run, the decisions and the result are in
