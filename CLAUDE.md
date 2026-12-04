@@ -93,22 +93,24 @@ trained drafters lost more of their accepted tokens (11 to 21% against A1's 5 to
 registered is left for the server's GPU, and `bash scripts/ncp/e1_backup.sh` packs the runs to copy off. Next: P1
 (the laptop) and the mobile stage's registration.**
 
-**E2 (Track 1; branch `e2-dflash` from `e0` at `c70a49d`; `docs/e2.md` is its ground truth): a light
-block-diffusion drafter (5 layers at the target's width, B = 16, K = 1, 200.6M parameters) that reads five
-intermediate layers of the frozen `google/gemma-4-E2B-it` through KV injection (DFlash, arXiv:2602.06036) and drafts
-a block in one call. Registered on 3 December 2026; the author confirmed its decisions D1 to D12 on 4 December
-2026 (08:01 KST). Stage 0's first attempt failed K0-2 (22.29 GiB against 21.5); the trainer now recomputes the
-drafter's layers and the loss's logits in the backward pass (the same gradients, tested), and the second attempt
-cleared every gate (13.88 GiB; a cycle at G = 15 costs 1.407 steps of the model alone in bfloat16, 1.488 in
-float32; 96 of 96 exact in float32; Section 11.3). Stage 1 ran whole on `fc2ecdf` (4 December 2026, 9.06 hours;
-11.4): 13,312 rollouts (7.1M response tokens), 8,390 steps. **The pilot reads P-STOP** (11.5): 1.457 [1.437, 1.478]
-tokens per cycle at G = 3 along IFEval's 541 float32 continuations, a predicted 1.007x against Google's drafter's
-1.350x, the curve flat (1.029x over the last third); the decode table measured 0.97 [0.92, 1.03], exact on 40 of
-40. The post-mortem (11.6) finds no defect against Gemma 4 or DFlash: slot 1 drafts 0.567 of held-out rollouts and
-0.360 of IFEval, from too little data of too few sources (1.2% of DFlash's ablation budget; training loss 3.39
-against 4.23 held out), and 2.0x needs 4.1 times IFEval's accepted drafts. A diagnosis without training is
-registered and built (11.7: `bash scripts/ncp/e2_diagnose.sh`, then `show`); the recommendation (11.8) is to close
-Track 1 and turn to P1, then the mobile stage. The author decides; no new training run before he does.**
+**E2 (Track 1; branch `e2-dflash` from `e0` at `c70a49d`; `docs/e2.md` is its ground truth) is closed at P-STOP
+by the author's decision (5 December 2026, 00:11 KST; Section 11.10).** It tested a light block-diffusion drafter (5
+layers at the target's width, B = 16, K = 1, 200.6M parameters) that reads five intermediate layers of the frozen
+`google/gemma-4-E2B-it` through KV injection (DFlash, arXiv:2602.06036) and drafts a block in one call; registered on
+3 December 2026, D1 to D12 confirmed on 4 December. Stage 0 cleared every gate on its second attempt (the trainer
+recomputes the drafter's layers and the loss's logits in the backward pass: 13.88 GiB; a cycle at G = 15 costs 1.488
+steps of the model alone in float32, every arm exact; Section 11.3). Stage 1 (9.06 hours on `fc2ecdf`: 13,312
+rollouts, 8,390 steps) read P-STOP (11.5): 1.457 [1.437, 1.478] tokens per cycle at G = 3 along IFEval's 541 float32
+continuations, a predicted 1.007x against Google's drafter's 1.350x; the decode table measured 0.97 [0.92, 1.03],
+exact on 40 of 40. The post-mortem (11.6) found no defect, and the diagnosis (11.9, on `1971b72`) bears it out: the
+drafter reads the target mainly through layer 24 (mean-ablating it costs slot 1 0.181 on held-out rollouts); its
+first draft hits 0.444 along E1's development continuations against Google's 0.592, and its tokens per cycle (1.626)
+trail every E1 drafter there; slot 1 does not change with the place in the response; on IFEval the lexical
+instructions, other languages above all, cost the most per prompt, but 83% of the slot-1 gap lies in prompts without
+them. The drafters distilled on English rollouts (A2, A3-0, E2) lose 21 to 27% of their tokens per cycle on IFEval's
+response-language prompts, Google's 5% (computed, 31 prompts): a drafter for a bilingual product needs rollouts in
+every language it serves. The sealed test set (No Robots `test`) was never read. What follows (P1 first, drafting for
+a domain, or Track 2) is the author's to choose.**
 
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
@@ -183,7 +185,7 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_diagnose.py` | | the pilot's diagnosis (Section 11.7; described, not read): `split` (D-1, files only: E2's IFEval count by instruction group and by the anchor's place, beside an E1 table's measured arms), `e1dev` (D-2: a count along E1's development table beside E1's counts, `E1_DEV`), `taps` (D-3: each tap mean-ablated, the taps' RMS and their shares of the context projection) |
 | `scripts/ncp/e2_overnight.sh` | | E2's night: the setup (downloads, prompts, the E2 tests) in the foreground, then Stage 0 and, only if it clears, Stage 1 in tmux (session e2); a kill-gate writes `runs/e2/KILLED`; a relaunch clears it, keeps a failed Stage 0 under `runs/e2/stage0-attempts/` and reuses the downloads and prompts; `show` |
 | `scripts/ncp/e2_diagnose.sh` | | the diagnosis on the L4 (no training, about 15 minutes, predicted): D-1 in the foreground, then D-2 and D-3 in tmux (session e2-diag), each skipped once done; `show` |
-| `docs/e2.md` | | the pre-registration of E2 (confirmed 4 December 2026) and its record: the target's choice and the cycle-cost model, the drafter, the loop and the count, the data, the training and its memory (6.1), Stage 0's gates, Stage 1's readings, the decisions D1 to D12, Stage 0's attempts (11.1, 11.3), the bfloat16 oracle (11.2), Stage 1 and its reading P-STOP (11.4, 11.5), the post-mortem (11.6), the diagnosis (11.7) and the recommendation (11.8) |
+| `docs/e2.md` | | the pre-registration of E2 (confirmed 4 December 2026) and its record: the target's choice and the cycle-cost model, the drafter, the loop and the count, the data, the training and its memory (6.1), Stage 0's gates, Stage 1's readings, the decisions D1 to D12, Stage 0's attempts (11.1, 11.3), the bfloat16 oracle (11.2), Stage 1 and its reading P-STOP (11.4, 11.5), the post-mortem (11.6), the diagnosis (11.7) and its results (11.9), the recommendation (11.8) and the closure of Track 1 (11.10) |
 | `docs/e1.md` | | the pre-registration of E1 (Step 0 confirmed and frozen, 25 November 2026): the question and the author's decisions, setup and preflight, Step 0's measurements and timing rules, reading rules R1 to R5, choices C1 to C11; Step 1 as a sketch with A3's design (D1 to D8, its oracle and break-even gates) and the prior work on block latents; what could not be tested off the server; Step 0's tables and their readings (Section 10); Step 1's draft registration, S1 to S14 with A3's D1 to D8 (Section 11); the protocol run's registration, a draft for the author (Section 12) |
 | `docs/e0.md` | Secs. 6.2, 6.4 | the pre-registration of E0: the checks before the run and their reading rules, the open choices C1 to C12, H1 to H3 verbatim, the table E0 fills, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
@@ -487,6 +489,7 @@ C9).
 - **The pilot's diagnosis reads and gates nothing** (`e2_diagnose`; `docs/e2.md`, Section 11.7; 4 December 2026).
   Its counts are `e2_count`'s (the drafting split into `drafts_from_features`, its results unchanged, tested); its
   mean ablation takes a tap's mean over the prompt's positions from the second, so nothing of the continuation
-  enters the mean, and the start token's position keeps its states. No new training run of E2 starts before the
-  author decides on Section 11.8.
+  enters the mean, and the start token's position keeps its states.
+- **Track 1 is closed** (the author, 5 December 2026; `docs/e2.md`, Section 11.10): nothing more of it runs under its
+  registration, and No Robots' `test` split stays sealed for a later registration, which says so before it runs.
 
