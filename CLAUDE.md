@@ -97,13 +97,18 @@ registered is left for the server's GPU, and `bash scripts/ncp/e1_backup.sh` pac
 block-diffusion drafter (5 layers at the target's width, B = 16, K = 1, 200.6M parameters) that reads five
 intermediate layers of the frozen `google/gemma-4-E2B-it` through KV injection (DFlash, arXiv:2602.06036) and drafts
 a block in one call. Registered on 3 December 2026; the author confirmed its decisions D1 to D12 on 4 December
-2026 (08:01 KST). Stage 0's first attempt (3 December 2026, 23:38 KST) measured a cycle at G = 15 at 1.405 steps
-of the model alone in bfloat16 and 1.488 in float32, every arm exact in float32 (96 of 96), and failed K0-2 (the
-training probe at 22.29 GiB against 21.5); Stage 1 did not start. The trainer now recomputes the drafter's layers
-and the loss's logits in the backward pass (the same gradients, tested), the probe runs the trainer's own step on
-its largest batches (12,288 slots; about 13.9 GiB computed off the server), and Stage 0 runs again whole
-(`bash scripts/ncp/e2_overnight.sh`, then `show`). The bfloat16 oracle's low acceptance is the verification pass's
-rounding (`docs/e2.md`, Section 11.2): nothing to fix.**
+2026 (08:01 KST). Stage 0's first attempt failed K0-2 (22.29 GiB against 21.5); the trainer now recomputes the
+drafter's layers and the loss's logits in the backward pass (the same gradients, tested), and the second attempt
+cleared every gate (13.88 GiB; a cycle at G = 15 costs 1.407 steps of the model alone in bfloat16, 1.488 in
+float32; 96 of 96 exact in float32; Section 11.3). Stage 1 ran whole on `fc2ecdf` (4 December 2026, 9.06 hours;
+11.4): 13,312 rollouts (7.1M response tokens), 8,390 steps. **The pilot reads P-STOP** (11.5): 1.457 [1.437, 1.478]
+tokens per cycle at G = 3 along IFEval's 541 float32 continuations, a predicted 1.007x against Google's drafter's
+1.350x, the curve flat (1.029x over the last third); the decode table measured 0.97 [0.92, 1.03], exact on 40 of
+40. The post-mortem (11.6) finds no defect against Gemma 4 or DFlash: slot 1 drafts 0.567 of held-out rollouts and
+0.360 of IFEval, from too little data of too few sources (1.2% of DFlash's ablation budget; training loss 3.39
+against 4.23 held out), and 2.0x needs 4.1 times IFEval's accepted drafts. A diagnosis without training is
+registered and built (11.7: `bash scripts/ncp/e2_diagnose.sh`, then `show`); the recommendation (11.8) is to close
+Track 1 and turn to P1, then the mobile stage. The author decides; no new training run before he does.**
 
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
@@ -170,13 +175,15 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `scripts/ncp/e1_backup.sh` | | what the runs leave on the server, in one archive to copy off before it is stopped (`docs/e1.md`, Section 12.7): `plan` (what is kept and left out, the sizes, the free space), `pack` (in tmux) or `run`, `show`; everything under `runs/` but the downloads, the environments, the runtimes' homes and P3's copies of Google's file, with a sha256 for every file kept and every download, the checkout's commit and each environment's packages; no GPU, nothing deleted |
 | `chat_vpa/e2_drafter.py` | | E2's drafter (`docs/e2.md`, Section 3): `KVBlockDrafter` (the context of the tapped target layers projected once and injected as keys and values in every layer; the anchor's own embedding and a mask vector as the block's inputs; the target's output layer shared, frozen), `hidden` (many blocks at once; `checkpoint=True` recomputes each layer in the backward pass), `ContextCache` and `draft` (one block after the accepted positions), `tap_features`, `spec_for`, `build_drafter`, checkpoints of stage `e2-kv` |
 | `chat_vpa/e2_decode.py` | | E2's loop: the released model's assisted `generate` with `KVBlockCandidates` (the target asked for the tapped layers only; each cycle's anchor recorded); arms `e2:G` and `e2:G:oracle` (the `ar` arm's tokens as drafts: a cost measurement that conditions on the reference), beside `e1_decode`'s arms |
-| `chat_vpa/e2_count.py` | | E2's count: the block's drafts after every anchor from one pass of the target, the loop's cycles walked per G (`walk`), tokens per cycle with paired bootstraps, the predicted speed-up with Stage 0's measured costs |
+| `chat_vpa/e2_count.py` | | E2's count: the block's drafts after every anchor from one pass of the target (`drafts_from_features` from given tap states), the loop's cycles walked per G (`walk`), tokens per cycle with paired bootstraps, the predicted speed-up with Stage 0's measured costs |
 | `chat_vpa/e2_data.py` | | E2's data (Section 5): the training mix (UltraChat `train_sft`, Dolly, CodeAlpaca at 40, 30, 30%, every prefix at those shares; a format directive on every third prompt), the held-out set, the sealed test set (No Robots `test`; `refuse_sealed`), rollouts of up to 1,024 new tokens in two stages of 512 |
 | `chat_vpa/e2_train.py` | | E2's pilot training (Section 6): random anchors in the response, slot weights exp(-(k - 1) / 7), `CappedCrossEntropy` (the soft-capped loss in chunks of `loss_chunk` slots, its logits computed again in the backward pass), `train_step` (also Stage 0's probe), the time plan of `--hours`, resumption, held-out curves |
 | `chat_vpa/e2_stage0.py` | | Stage 0 (Section 7): cycle costs with an untrained drafter (`e2:G`, `e2:G:oracle`), exactness, `partings` (where each arm parts from `ar`; the oracle's tokens per cycle before and after), the training probe on the trainer's largest batches (`probe_shapes`), the kill-gates K0-1 to K0-4 (exit status 3) |
 | `chat_vpa/e2_report.py` | | the overnight run's page and the pilot's reading P-GO, P-EXTEND, P-STOP (Section 8.2) |
+| `chat_vpa/e2_diagnose.py` | | the pilot's diagnosis (Section 11.7; described, not read): `split` (D-1, files only: E2's IFEval count by instruction group and by the anchor's place, beside an E1 table's measured arms), `e1dev` (D-2: a count along E1's development table beside E1's counts, `E1_DEV`), `taps` (D-3: each tap mean-ablated, the taps' RMS and their shares of the context projection) |
 | `scripts/ncp/e2_overnight.sh` | | E2's night: the setup (downloads, prompts, the E2 tests) in the foreground, then Stage 0 and, only if it clears, Stage 1 in tmux (session e2); a kill-gate writes `runs/e2/KILLED`; a relaunch clears it, keeps a failed Stage 0 under `runs/e2/stage0-attempts/` and reuses the downloads and prompts; `show` |
-| `docs/e2.md` | | the pre-registration of E2 (confirmed 4 December 2026) and its record: the target's choice and the cycle-cost model, the drafter, the loop and the count, the data, the training and its memory (6.1), Stage 0's gates, Stage 1's readings, the decisions D1 to D12, Stage 0's attempts (11.1) and the bfloat16 oracle (11.2) |
+| `scripts/ncp/e2_diagnose.sh` | | the diagnosis on the L4 (no training, about 15 minutes, predicted): D-1 in the foreground, then D-2 and D-3 in tmux (session e2-diag), each skipped once done; `show` |
+| `docs/e2.md` | | the pre-registration of E2 (confirmed 4 December 2026) and its record: the target's choice and the cycle-cost model, the drafter, the loop and the count, the data, the training and its memory (6.1), Stage 0's gates, Stage 1's readings, the decisions D1 to D12, Stage 0's attempts (11.1, 11.3), the bfloat16 oracle (11.2), Stage 1 and its reading P-STOP (11.4, 11.5), the post-mortem (11.6), the diagnosis (11.7) and the recommendation (11.8) |
 | `docs/e1.md` | | the pre-registration of E1 (Step 0 confirmed and frozen, 25 November 2026): the question and the author's decisions, setup and preflight, Step 0's measurements and timing rules, reading rules R1 to R5, choices C1 to C11; Step 1 as a sketch with A3's design (D1 to D8, its oracle and break-even gates) and the prior work on block latents; what could not be tested off the server; Step 0's tables and their readings (Section 10); Step 1's draft registration, S1 to S14 with A3's D1 to D8 (Section 11); the protocol run's registration, a draft for the author (Section 12) |
 | `docs/e0.md` | Secs. 6.2, 6.4 | the pre-registration of E0: the checks before the run and their reading rules, the open choices C1 to C12, H1 to H3 verbatim, the table E0 fills, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
@@ -477,4 +484,9 @@ C9).
   logits and computes them again in place, chunk by chunk, in float32 (float64 if the output layer is). Their tests
   (the plain path's states and gradients, a float64 reference written with autograd's functions, `gradcheck`, what
   autograd keeps) stay.
+- **The pilot's diagnosis reads and gates nothing** (`e2_diagnose`; `docs/e2.md`, Section 11.7; 4 December 2026).
+  Its counts are `e2_count`'s (the drafting split into `drafts_from_features`, its results unchanged, tested); its
+  mean ablation takes a tap's mean over the prompt's positions from the second, so nothing of the continuation
+  enters the mean, and the start token's position keeps its states. No new training run of E2 starts before the
+  author decides on Section 11.8.
 

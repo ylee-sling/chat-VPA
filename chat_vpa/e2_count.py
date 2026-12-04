@@ -43,8 +43,8 @@ from torch import Tensor
 
 from chat_vpa.e2_drafter import KVBlockDrafter, block_logits, tap_features
 
-__all__ = ["accepted_length", "all_anchor_drafts", "count", "draft_limit", "hits_table", "read_continuations",
-           "render", "summarize", "walk"]
+__all__ = ["accepted_length", "all_anchor_drafts", "count", "count_row", "draft_limit", "drafts_from_features",
+           "hits_table", "read_continuations", "render", "sequence_ids", "summarize", "walk"]
 
 
 def accepted_length(drafts: Sequence[int], truth: Sequence[int]) -> int:
@@ -84,12 +84,27 @@ def all_anchor_drafts(drafter: KVBlockDrafter, target: Any, prompt_ids: Sequence
                       chunk: int = 32) -> Tensor:
     """The block's drafts after every anchor of a continuation: ``[n - 1, B - 1]`` token ids (row j: the drafts
     for the places j + 1, ..., j + B - 1), from one pass of the target over prompt and continuation."""
-    device = next(drafter.parameters()).device
-    start, n = len(prompt_ids), len(response_ids)
-    if start < 1 or n < 2:
-        raise ValueError("need a prompt and a continuation of at least two tokens")
-    ids = torch.tensor([list(prompt_ids) + list(response_ids)], dtype=torch.long, device=device)
+    ids = sequence_ids(drafter, prompt_ids, response_ids)
     features = tap_features(target, ids, torch.ones_like(ids), drafter.spec.taps)
+    return drafts_from_features(drafter, target, ids, features, len(prompt_ids), chunk)
+
+
+def sequence_ids(drafter: KVBlockDrafter, prompt_ids: Sequence[int], response_ids: Sequence[int]) -> Tensor:
+    """``[1, T]``: prompt and continuation on the drafter's device."""
+    if len(prompt_ids) < 1 or len(response_ids) < 2:
+        raise ValueError("need a prompt and a continuation of at least two tokens")
+    device = next(drafter.parameters()).device
+    return torch.tensor([list(prompt_ids) + list(response_ids)], dtype=torch.long, device=device)
+
+
+@torch.no_grad()
+def drafts_from_features(drafter: KVBlockDrafter, target: Any, ids: Tensor, features: Tensor, start: int,
+                         chunk: int = 32) -> Tensor:
+    """``all_anchor_drafts`` from given tap states ``features`` ``[1, T, taps * d]`` of ``ids`` ``[1, T]``, whose
+    continuation starts at ``start``: so that states changed on purpose (``e2_diagnose``) are drafted from the
+    same way."""
+    device = ids.device
+    n = ids.shape[1] - start
     positions = torch.arange(ids.shape[1], device=device)[None]
     context = drafter.context_keys_values(drafter.encode_context(features), positions)
     embed, head = target.get_input_embeddings(), target.get_output_embeddings().weight
@@ -127,14 +142,18 @@ def count(drafter: KVBlockDrafter, target: Any, records: Sequence[dict[str, Any]
         if len(response) < 2:
             continue
         hits = hits_table(all_anchor_drafts(drafter, target, record["prompt_ids"], response, chunk), response)
-        width = hits.shape[1]
-        inside = [max(0, len(response) - 1 - k) for k in range(width)]
-        chain = hits.long().cumprod(1)
-        prior = [inside[0]] + [int(chain[:inside[k], k - 1].sum()) for k in range(1, width)]
-        out.append({"id": record["id"], "n": len(response), "accepted": chain.sum(1).tolist(),
-                    "slot_hits": hits.sum(0).tolist(), "slot_anchors": inside, "slot_prior": prior,
-                    "slot_chain": chain.sum(0).tolist()})
+        out.append(count_row(record["id"], response, hits))
     return out
+
+
+def count_row(name: str, response: Sequence[int], hits: Tensor) -> dict[str, Any]:
+    """One continuation's row of ``count`` from its ``hits_table``."""
+    width = hits.shape[1]
+    inside = [max(0, len(response) - 1 - k) for k in range(width)]
+    chain = hits.long().cumprod(1)
+    prior = [inside[0]] + [int(chain[:inside[k], k - 1].sum()) for k in range(1, width)]
+    return {"id": name, "n": len(response), "accepted": chain.sum(1).tolist(), "slot_hits": hits.sum(0).tolist(),
+            "slot_anchors": inside, "slot_prior": prior, "slot_chain": chain.sum(0).tolist()}
 
 
 def _ratio(a: Any, b: Any) -> Any:
