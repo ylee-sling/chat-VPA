@@ -92,6 +92,16 @@ the L4, 55 on the CPU), and every drafter pays over the model alone in every tab
 trained drafters lost more of their accepted tokens (11 to 21% against A1's 5 to 13%, computed). Nothing
 registered is left for the server's GPU, and `bash scripts/ncp/e1_backup.sh` packs the runs to copy off. Next: P1
 (the laptop) and the mobile stage's registration.**
+**E2 Track 2 (branch `e2-qat`, from `e0` at `c70a49d`; `docs/e2_qat.md` is its ground truth, and the project notes
+`claude/e2-track1-closed-2026-12-05.md` and `claude/e2-track2-kickoff-2026-12-05.md` its context).** A one-pass parallel
+drafter with QAT on an open quantised runtime. The author confirmed T1 to T9 on 5 December 2026 (10:34 KST): llama.cpp
+`b13002` (`e339c7d`), Google's QAT Q4_0 file of Gemma 4 E2B with its matched and float assistants, the drafter's token
+table in Q4_0 and the rest in F16 (T5), a 45/45/10 English, Korean and format-directive mix, IFEval and IFEval-Ko for
+development, No Robots and KITE / KoMT-Bench sealed. Stage 0 (no training) is registered and built, and ran end to end
+on tiny stand-ins in the sandbox (the accounting exact; with flash attention on, the CPU build's greedy output depended
+on the server's request history, so every cell runs with it off): `bash scripts/ncp/e2_qat_stage0.sh`, then `show`.
+It has not run on the server. Stage 1 is a sketch and is not built. `e0` and `e2-dflash` (`fc8303a`) are not touched
+from this branch.**
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
 where it and the preprint disagree. The code on `main` is text-VPA's verified Stage 0 code (`docs/provenance.md`).
@@ -157,6 +167,12 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `scripts/ncp/e1_backup.sh` | | what the runs leave on the server, in one archive to copy off before it is stopped (`docs/e1.md`, Section 12.7): `plan` (what is kept and left out, the sizes, the free space), `pack` (in tmux) or `run`, `show`; everything under `runs/` but the downloads, the environments, the runtimes' homes and P3's copies of Google's file, with a sha256 for every file kept and every download, the checkout's commit and each environment's packages; no GPU, nothing deleted |
 | `docs/e1.md` | | the pre-registration of E1 (Step 0 confirmed and frozen, 25 November 2026): the question and the author's decisions, setup and preflight, Step 0's measurements and timing rules, reading rules R1 to R5, choices C1 to C11; Step 1 as a sketch with A3's design (D1 to D8, its oracle and break-even gates) and the prior work on block latents; what could not be tested off the server; Step 0's tables and their readings (Section 10); Step 1's draft registration, S1 to S14 with A3's D1 to D8 (Section 11); the protocol run's registration, a draft for the author (Section 12) |
 | `docs/e0.md` | Secs. 6.2, 6.4 | the pre-registration of E0: the checks before the run and their reading rules, the open choices C1 to C12, H1 to H3 verbatim, the table E0 fills, the decision record |
+| `chat_vpa/e2_qat_quant.py` | | E2 Track 2 (`docs/e2_qat.md`, not in the preprint): GGML's Q4_0 and Q8_0 quantisers bit for bit, the CPU backend's activation rules (`vec_dot_type`: Q8_0 with AVX2's rounding, Q8_K, float16, bfloat16), straight-through fake quantisation, `engine_inputs` (pre-hooks on a model's `nn.Linear`s by GGML type) |
+| `chat_vpa/e2_qat_gguf.py` | | GGUF files in Transformers: inventories, the pinned converter's names (`gguf_name`), dequantised tensors in chunks of rows, `mirror_weights` (refused if incomplete), `mirror_drafter`, `engine_types`, `compare_checkpoint` (Google's Q4_0 blocks against Q4_0 of a float checkpoint) |
+| `chat_vpa/e2_qat_engine.py` | | `llama-server` as the engine: one cell per server (`ServerConfig`, `command`: one slot, no prompt cache, flash attention off, metrics, trace log), greedy requests on token ids, the counters (`/metrics`, the drafter's `statistics draft-mtp` line), `run_cell` |
+| `chat_vpa/e2_qat_stage0.py` | | Stage 0 (`docs/e2_qat.md`, Section 4): the plan of 35 cells, `models` (the Hub's ids and commits, downloads, sha256 against the Hub, conversions), `prompts` (32 IFEval and 32 IFEval-Ko), `run`, `mirror` (`count_mirror`, `engine_walk`: the server's accounting; `llama_visibility`: its sliding window), `read` (K0-1 to K0-4, Q3), `show`, `build_tiny` (the dry run's stand-ins) |
+| `scripts/ncp/e2_qat_stage0.sh` | | Stage 0 in tmux (session e2-qat): `setup` (llama.cpp `b13002` under `runs/assets/llama.cpp`: the source, the CPU build, a CUDA build from the source if nvcc exists else the release's Vulkan build; gguf-py into the `.venv` with `--no-deps`), `models`, `prompts`, `gpu`, `cpu`, `mirror`, `read`; `show`; `dry` (the pipeline on stand-ins with the CPU build) |
+| `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 1 and 2 as a sketch, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
 
@@ -185,7 +201,8 @@ ruff check .                            # must pass
    author's request of 23 November 2026): routine engineering, repository formatting and minor implementation
    choices are made, recorded where they belong and reported, not proposed. Pause for the author only when a
    decision affects a pre-registered protocol, a scientific conclusion or a significant amount of GPU time.
-8. **Git:** `main` holds the import; work on E0 goes to branch `e0`; pull requests when the author asks.
+8. **Git:** `main` holds the import; work on E0 goes to branch `e0`; E2 Track 2 goes to `e2-qat` (from `e0` at
+   `c70a49d`), which leaves `e0` and `e2-dflash` untouched; pull requests when the author asks.
 9. **Commit trailers** (the author's request of 23 November 2026). Every commit message ends with one block of
    trailers, with no blank line inside it (git and GitHub read only the last paragraph as trailers): first
    `Co-authored-by: Yeonseok Lee <ylee@sling.ai.kr>`, then the attribution lines that the session's instructions
@@ -225,6 +242,9 @@ ruff check .                            # must pass
 
 ## Tests
 
+- E2 Track 2's tests that need llama.cpp (the converter, the CPU build) run only where its setup has placed it
+  (`runs/assets/llama.cpp`, or the directory `E2_QAT_LLAMA` names) and are skipped elsewhere; there the dry run
+  end to end (`tests/test_e2_qat_stage0.py`) adds about a minute.
 - Every test compares against a reference computed independently (explicit loops, float64 where possible, or
   transformers' own Gemma 4), never with the function under test. Fixed seeds; values, not only shapes; CPU.
   float32 against float64: `rtol=1e-5, atol=1e-6` unless a stated numerical reason requires more. Monte Carlo
@@ -248,6 +268,10 @@ ruff check .                            # must pass
   checker under `runs/assets/venvs/` (another torch stays inside vLLM's), downloads E1's assets to
   `runs/assets/` and adds `pyarrow` to text-VPA's `.venv` if it is missing. Training and every PyTorch
   measurement still run in text-VPA's `.venv`; a foreign runtime runs with its home under `runs/assets/home`.
+  **E2 Track 2 (T8, the author's decision of 5 December 2026):** `scripts/ncp/e2_qat_stage0.sh setup` places llama.cpp
+  `b13002` under `runs/assets/llama.cpp` (its source, the release's CPU build, and a GPU build) and installs gguf-py
+  from that source into text-VPA's `.venv` with `--no-deps` (it pins nothing). A patch of llama.cpp lives under
+  `scripts/ncp/` (T9).
 - The system Python 3.10 carries ROS 2 Humble: every script unsets `PYTHONPATH PYTHONHOME PYTHONSTARTUP
   VIRTUAL_ENV CONDA_PREFIX` and sets `PYTHONNOUSERSITE=1`; one-off commands run as
   `env -u PYTHONPATH ~/text-VPA/.venv/bin/python ...`.
@@ -432,3 +456,29 @@ C9).
 - **In bfloat16 the model's own `generate` and this repository's realizer path can choose different tokens**
   (2 of 48 positions on the tests' tiny model; none in float32): a check of exact equality between two code
   paths is made in float32, or its bfloat16 result is reported as a measurement.
+
+### E2 Track 2 (5 December 2026; `docs/e2_qat.md` is its ground truth)
+
+- **The engine is llama.cpp `b13002` (`e339c7d`) and nothing else** (T1): its converter and gguf-py from the pinned
+  clone, its release builds (or a CUDA build of the same source). A speed-up names the build (CPU, Vulkan or CUDA),
+  the device and the thread count, and is never carried to another runtime.
+- **Every server runs with flash attention off** (`-fa off`), one slot, no prompt cache, no context checkpoints: with
+  flash attention on, the CPU build's greedy output for a prompt depended on the requests served before it (measured
+  on the stand-ins), so no plain run would be a reference. `plain-2` serves the prompts in reverse order to check the
+  reference's reproducibility on the device.
+- **The engine's acceptance comes from its own counters** (`draft_n_accepted`, `spec_decode_num_drafts_total`), and a
+  count on the mirror is compared with them through `engine_walk`, which reproduces the server's accounting: a cycle
+  drafts min(G, budget - n_gen - 1) tokens, none is a plain step, and a response ended by a stop token may accept
+  that token as a draft. E1's `tokens_per_cycle` is the same walk without the budget (tested).
+- **The mirror is the released Transformers model with the file's dequantised tensors**, mapped as the pinned
+  converter names them; a tensor without a parameter or a matrix without a tensor refuses the mirror. Its activation
+  rules are the CPU backend's (`e2_qat_quant`); the KV cache's float16, the GPU backends' activation rules and the
+  kernels' summation order are not simulated, and a count with them is reported as a count on the mirror, never as
+  the engine's result. The drafter's output layer is a product in E1's `drafter_choices`, so its input rule is
+  applied by wrapping that function (`output_inputs`), as the window is by `llama_visibility`.
+- **A scalar over a tensor is the tensor's reciprocal times the scalar in PyTorch**, one rounding more than C's
+  division: where ggml divides a constant by a value (`127.f / amax`, `-127.f / max`), the code divides a tensor by a
+  tensor, or a bit-for-bit test against ggml fails.
+- **The Hub's files are taken at the commit looked up when `models` runs** and hashed against the Hub's sha256; E1's
+  downloads (`.complete`) are reused, never downloaded over; a file that differs from the Hub's current commit is
+  reported, not replaced.
