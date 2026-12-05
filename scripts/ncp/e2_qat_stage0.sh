@@ -164,26 +164,43 @@ vulkan_release() {
   GPU_DIR="$LLAMA/vulkan"
 }
 
-# install_gguf: gguf-py from the pinned source into text-VPA's .venv, without its dependencies (T8). That .venv was
-# made by uv and has no pip on the server: pip where there is one, else uv (on PATH or in ~/.local/bin).
-install_gguf() {
-  local want have uv
-  want="$(sed -n 's/^version = "\(.*\)"/\1/p' "$LLAMA/src/gguf-py/pyproject.toml" | head -n 1)"
-  have="$("$PY" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>/dev/null || true)"
-  if [[ "$have" == "$want" ]]; then
-    return 0
-  fi
-  log "adding gguf $want (llama.cpp's gguf-py at $TAG, --no-deps: it pins nothing)" \
-    "to $("$PY" -c 'import sys; print(sys.prefix)')"
+# venv_install <what...>: packages into text-VPA's .venv without their dependencies. That .venv was made by uv and has
+# no pip on the server: pip where there is one, else uv (on PATH or in ~/.local/bin).
+venv_install() {
+  local uv
   if "$PY" -m pip --version >/dev/null 2>&1; then
-    "$PY" -m pip install -q --no-deps "$LLAMA/src/gguf-py" || die "pip could not install gguf-py"
+    "$PY" -m pip install -q --no-deps "$@" || die "pip could not install $*"
     return 0
   fi
   uv="$(command -v uv || true)"
   if [[ -z "$uv" && -x "$HOME/.local/bin/uv" ]]; then uv="$HOME/.local/bin/uv"; fi
-  [[ -n "$uv" ]] || die "$PY has no pip and uv is not found (PATH, ~/.local/bin): gguf-py cannot be installed"
+  [[ -n "$uv" ]] || die "$PY has no pip and uv is not found (PATH, ~/.local/bin): $* cannot be installed"
   log "  with $uv (the .venv has no pip)"
-  "$uv" pip install -q --python "$PY" --no-deps "$LLAMA/src/gguf-py" || die "uv could not install gguf-py"
+  "$uv" pip install -q --python "$PY" --no-deps "$@" || die "uv could not install $*"
+}
+
+# install_gguf: gguf-py from the pinned source into text-VPA's .venv, without its dependencies (T8), then any of its
+# pure-Python dependencies that is missing (requests was, on the server, on 5 December 2026); numpy must be there.
+install_gguf() {
+  local want have module package missing=()
+  want="$(sed -n 's/^version = "\(.*\)"/\1/p' "$LLAMA/src/gguf-py/pyproject.toml" | head -n 1)"
+  have="$("$PY" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>/dev/null || true)"
+  if [[ "$have" != "$want" ]]; then
+    log "adding gguf $want (llama.cpp's gguf-py at $TAG, --no-deps: it pins nothing)" \
+      "to $("$PY" -c 'import sys; print(sys.prefix)')"
+    venv_install "$LLAMA/src/gguf-py"
+  fi
+  for module in requests:requests yaml:pyyaml tqdm:tqdm; do
+    package="${module#*:}"
+    "$PY" -c "import ${module%%:*}" 2>/dev/null || missing+=("$package")
+  done
+  if (( ${#missing[@]} )); then
+    log "adding gguf-py's missing dependencies to the .venv: ${missing[*]} (tell the author)"
+    if [[ " ${missing[*]} " == *" requests "* ]]; then
+      missing+=(urllib3 idna certifi charset-normalizer)     # requests' own, if they are missing too
+    fi
+    venv_install "${missing[@]}"
+  fi
 }
 
 setup() {

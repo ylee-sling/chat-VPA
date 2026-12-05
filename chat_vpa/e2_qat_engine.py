@@ -68,11 +68,15 @@ class ServerConfig:
     synth: str | None = None                 # None, "accept" (every draft) or "reject" (none)
     gpu: bool = False
     threads: int | None = None
-    context: int = 4_096
+    context: int = 4_096                     # the whole context; each of ``parallel`` slots gets context / parallel
     extra: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    parallel: int = 1                        # slots served at once (the rollouts of Stage 1; every cell: 1)
+    log_level: int = 4                       # 4, trace: where the drafter's statistics are printed
 
     def __post_init__(self) -> None:
+        if self.parallel < 1:
+            raise ValueError("parallel must be at least 1")
         if (self.drafter is None) != (self.g == 0):
             raise ValueError("a drafter needs a draft length G >= 1, and G needs a drafter")
         if self.synth not in (None, "accept", "reject"):
@@ -84,7 +88,8 @@ class ServerConfig:
 def command(config: ServerConfig, port: int, log: Path, host: str = "127.0.0.1") -> list[str]:
     """The server's command line for ``config`` (module docstring)."""
     args = [str(Path(config.binary_dir) / "llama-server"), "-m", config.target, "-c", str(config.context),
-            "-np", "1", "-cram", "0", "-ctxcp", "0", "-fit", "off", "-fa", "off", "--metrics", "-lv", "4",
+            "-np", str(config.parallel), "-cram", "0", "-ctxcp", "0", "-fit", "off", "-fa", "off", "--metrics",
+            "-lv", str(config.log_level),
             "--host", host, "--port", str(port), "--log-file", str(log)]
     if config.gpu:
         args += ["-ngl", "999"]
@@ -220,6 +225,20 @@ class Server:
             time.sleep(0.05)
             lines = self.statistics()
         return lines
+
+    def generate(self, ids: Sequence[int], n_predict: int) -> dict[str, Any]:
+        """One greedy request and its response alone, without the engine's counters: several can run at once on a
+        server of ``parallel`` slots (the rollouts of Stage 1). The tokens end with the stop token if one ended
+        the response (``stop_type`` "eos")."""
+        body = json.dumps(request_body(ids, n_predict)).encode("utf-8")
+        request = urllib.request.Request(self.url + "/completion", data=body,
+                                         headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            reply = json.loads(response.read().decode("utf-8"))
+        timings = reply.get("timings", {})
+        return {"tokens": [int(t) for t in reply.get("tokens", [])], "stop_type": reply.get("stop_type"),
+                "prompt_n": int(timings.get("prompt_n", -1)), "predicted_n": int(timings.get("predicted_n", 0)),
+                "predicted_ms": float(timings.get("predicted_ms", 0.0))}
 
     def complete(self, ids: Sequence[int], n_predict: int) -> dict[str, Any]:
         """One request and what the engine counted for it (module docstring)."""

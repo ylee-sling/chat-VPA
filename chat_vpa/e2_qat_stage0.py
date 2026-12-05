@@ -670,22 +670,27 @@ def engine_walk(hits: Sequence[Sequence[bool]], g: int, budget: int, stopped: bo
 
 def count_mirror(target: Any, drafter_dir: Path, examples: Sequence[dict[str, Any]], budget: int,
                  stopped: Sequence[bool], device: Any, batch_size: int, pad_id: int,
-                 target_types: Mapping[str, str] | None, drafter_types: Mapping[str, str] | None) -> dict[str, Any]:
+                 target_types: Mapping[str, str] | None, drafter_types: Mapping[str, str] | None,
+                 realiser: Path | None = None) -> dict[str, Any]:
     """One drafter along the examples' responses on the mirror (module docstring): its hits at depths 1 .. 4 with
     the accepted prefix's keys and llama.cpp's sliding window, its choice the best token over the whole vocabulary
     (what llama.cpp drafts), then for each G E1's (cycles, tokens) and the engine's (steps, accepted drafts). With
     ``target_types`` and ``drafter_types`` every matrix of either takes its input as the CPU backend hands it to
-    the type of its weight (and the drafter's output layer that of its table); without them, the weights alone."""
+    the type of its weight (and the drafter's output layer that of its table); without them, the weights alone.
+    With ``realiser`` (a directory with E1's ``realiser.pt``) the drafter is a one-pass realiser's: its slots, all
+    drafted by one call, take the depths' place (Stage 1's one-pass arm)."""
     import gc
 
     import torch
     from transformers import Gemma4AssistantForCausalLM
 
     from chat_vpa.e1_count import _is_out_of_memory
-    from chat_vpa.e1_train import choice_hits, cluster_map, tokens_per_cycle
+    from chat_vpa.e1_train import choice_hits, cluster_map, load_realiser, tokens_per_cycle
     from chat_vpa.e2_qat_quant import activation_rule, engine_inputs
 
     drafter = Gemma4AssistantForCausalLM.from_pretrained(str(drafter_dir), dtype=torch.float32).to(device).eval()
+    module = load_realiser(Path(realiser), drafter).eval() if realiser is not None else None
+    depths = module.slots if module is not None else max(LENGTHS)
     clusters = cluster_map(drafter)
     rule = activation_rule(drafter_types["lm_head"]) if drafter_types and "lm_head" in drafter_types else None
     size = batch_size
@@ -696,7 +701,7 @@ def count_mirror(target: Any, drafter_dir: Path, examples: Sequence[dict[str, An
                 stack.enter_context(output_inputs(rule))
                 seen_target = stack.enter_context(engine_inputs(target, target_types)) if target_types else {}
                 seen_drafter = stack.enter_context(engine_inputs(drafter, drafter_types)) if drafter_types else {}
-                _, hits, sums = choice_hits(target, drafter, None, max(LENGTHS), examples, size, pad_id, device,
+                _, hits, sums = choice_hits(target, drafter, module, depths, examples, size, pad_id, device,
                                             1_024, clusters)
                 inputs = {"target": dict(seen_target), "drafter": dict(seen_drafter), "output": rule}
             break
@@ -707,7 +712,7 @@ def count_mirror(target: Any, drafter_dir: Path, examples: Sequence[dict[str, An
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         size = max(1, size // 2)
-    del drafter
+    del drafter, module
     gc.collect()
     per_prompt = []
     for example, h, stop in zip(examples, hits, stopped, strict=True):
@@ -715,7 +720,7 @@ def count_mirror(target: Any, drafter_dir: Path, examples: Sequence[dict[str, An
                            "e1": {str(g): list(tokens_per_cycle(h, g)) for g in LENGTHS},
                            "walk": {str(g): list(engine_walk(h, g, budget, stop)) for g in LENGTHS}})
     return {"per_prompt": per_prompt, "batch_size": size, "inputs": inputs,
-            "hit_rate": [sums["overall"][k] / sums["n"][k] if sums["n"][k] else None for k in range(max(LENGTHS))]}
+            "hit_rate": [sums["overall"][k] / sums["n"][k] if sums["n"][k] else None for k in range(depths)]}
 
 
 def mirror(args: argparse.Namespace) -> dict[str, Any]:

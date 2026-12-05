@@ -1,13 +1,16 @@
 # E2 Track 2: a one-pass parallel drafter with QAT on an open quantised runtime: pre-registration
 
-**Status, 5 December 2026: Stage 0 is registered and built; it has not run on the server.** The author confirmed
-the decisions T1 to T9 (Section 2) at 10:34 KST on 5 December 2026. Stage 0 trains nothing: it measures what
-llama.cpp at `b13002` does with Google's quantised Gemma 4 E2B and its two assistants on the L4 and on the
-server's CPU, and reads four gates and the size of Q3 by the rules of Section 4.3, which are fixed before it runs.
-The pipeline ran end to end on tiny stand-ins in the sandbox where it was written (Section 4.7); no number of that
-dry run is about Gemma 4. Stage 1 is a sketch (Section 5) and is registered, built and launched only after Stage 0
-is read. Sections 2 to 4 are frozen once Stage 0 starts on the server: a later change is a deviation, recorded in
-Section 7 with its date.
+**Status, 5 December 2026, evening: Stage 0 ran on the server and is read (Section 4.8): go, not lossless. Stage 1 is
+registered (Section 5), built and dry-run in the sandbox; it has not run on the server.** The author confirmed the
+decisions T1 to T9 (Section 2) at 10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp
+at `b13002` does with Google's quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and
+read four gates and the size of Q3 by the rules of Section 4.3. Its reading (17:18 KST): K0-1, K0-2 (on the L4) and
+K0-4 hold, K0-3 does not (no drafted configuration is token-identical to the plain run, so every speed-up of the track
+is labelled not lossless), and Q3 is big (the float assistant keeps 0.760 of the QAT assistant's accepted drafts per
+cycle on Google's Q4_0 file). Stage 1 trains Google's float assistant against the mirror of that file at T5's
+precision, as a sequential arm and as a one-pass arm, and reads U1 to U5 (Section 5.5), which the author confirms or
+amends before `read` runs. Sections 2 to 4 are frozen; Section 5 is frozen once Stage 1 starts on the server. A later
+change is a deviation, recorded in Section 7 with its date.
 
 Context: E1 is closed (`docs/e1.md`, 12.7) and E2 Track 1 is closed (project note
 `claude/e2-track1-closed-2026-12-05.md`). The kick-off survey of 5 December 2026 is in
@@ -247,32 +250,217 @@ random stand-in's near ties a batched verification and a single decode can choos
 K0-3 measures on Gemma 4 (*measured* on the stand-ins, CPU build; not a property of Gemma 4).
 `tests/test_e2_qat_stage0.py` runs a shorter dry run where llama.cpp is set up.
 
-## 5. Stage 1 and Stage 2 (sketch; registered only after Stage 0 is read)
+### 4.8 Stage 0 read (5 December 2026, on the server; the author's paste of `stage0.md` at 17:18 KST)
 
-### 5.1 Stage 1
+Stage 0 ran on `e2-qat` at `14ef2d7`: setup compiled llama.cpp `b13002` with CUDA 13.0 for the L4 in 8 minutes
+(`llama-server --list-devices` lists CUDA0, the NVIDIA L4), the dry run finished 35 of 35 cells, and the run all of its
+cells, the mirror and the reading (*measured* there; the full tables are in `runs/e2-qat/stage0/stage0.md` on the
+server). By the rules of Section 4.3:
 
-- **Data** (T6): the engine's own greedy rollouts of the Q4_0 target, up to 1,024 new tokens, on prompts mixed
-  45% English, 45% Korean, 10% format directives, split disjointly from the development pair and the sealed sets;
-  about 2.5 hours (T7).
-- **Arms** (T4, T5): (a) sequential, Google's matched assistant fine-tuned on the rollouts against the mirror, with
-  T5's Q4_0 fake quantisation of its table (straight-through); (b) one-pass with 4 slots in A3-0's form (one call
-  drafts 4 tokens), warm-started from the same assistant. About 3 hours each (T7).
-- **Reading**: each arm counted on the mirror (`engine_walk`) and measured in the engine where the engine can run it
-  (the sequential arm), against both Google assistants.
+| Gate | Reading | |
+|---|---|---|
+| K0-1 | holds | `draft-mtp` ran Google's matched drafter at every G on both devices |
+| K0-2 | holds on the L4 | best at G = 2: 1.398x over plain, K0-2's ratio 1.5 / 1.398 = 1.073 <= 1.15 (*measured*); on the CPU the best ratio was 1.728, i.e. a best speed-up of 1.5 / 1.728 = 0.868 (*computed* from the measured ratio): on the CPU with 4 threads the matched drafter costs |
+| K0-3 | **does not hold** | on neither device is every `qat-t5-gG` cell token-identical to the plain run; `plain-2` (the prompts in reverse order) gave `plain-1`'s responses on 64 of 64 prompts, so the reference is reproducible and the partings come from drafting (a batched verification and a single decode choose differently at near ties). Every speed-up of the track is labelled **not lossless** |
+| K0-4 | holds | the mirror's accepted drafts per verification step over the engine's at G = 4: 1.005 for both T5 drafters (registered); 0.996 to 1.039 over every G and both input modes (described) |
+| Q3 | **big** | the float assistant's accepted drafts per cycle over the matched one's at T5, G = 4, on the L4: 0.760 (English 0.800, Korean 0.729; *measured*) |
 
-### 5.2 The one-pass gate (T4)
+Described: Google's Q4_0 file is Q4_0 of its float QAT checkpoint, 1.0000 of its 58.2 million blocks identical
+(`compare_checkpoint`). Verdict: **go, but no device configuration is token-identical (K0-3): every speed-up is
+labelled not lossless.** What it means for Stage 1 (Section 4.3's consequences): Q3 is big, so QAT of a drafter
+against the deployed target is worth its cost in this runtime, and Stage 1's arms train against the mirror with T5's
+fake quantisation as the main line; the mirror is the engine to within half a percent (K0-4), so a count on it stands
+for the engine's acceptance; and the drafter pays on the L4 and costs on the CPU, so Stage 1's registered speed
+readings are the L4's, the CPU's described (and read for T4's gate, Section 5.5).
 
-The one-pass arm's predicted speed-up at G is tau_1p(G) / c_1p(G), with tau_1p counted on the mirror and c_1p from
-Stage 0's measured costs (4.3, *predicted*). The llama.cpp patch that runs it (under `scripts/ncp/`, T9) is built if
-its best predicted speed-up over G is at least 1.05 times the sequential arm's best measured speed-up, on the L4 or
-on the CPU. Otherwise the one-pass arm is reported by its count and its prediction only.
+Setup found one more package missing: gguf-py's `requests` was not in text-VPA's `.venv` (4.1 assumed it was); the
+author added it on 5 December 2026 (`~/.local/bin/uv pip install --python ~/text-VPA/.venv/bin/python requests`), and
+setup now adds a missing dependency of gguf-py the same way (Section 7).
 
-### 5.3 Stage 2 (T3)
+## 5. Stage 1 (registered 5 December 2026; `scripts/ncp/e2_qat_stage1.sh`)
+
+Section 1's second question, on the deployed target: can we train, on one L4, a sequential drafter and a one-pass
+drafter that drafts 4 tokens in one call, both quantisation-aware against Google's Q4_0 file, and how close do they
+come to Google's matched drafter in the engine? Built and dry-run in the sandbox on 5 December 2026 (5.8); not run on
+the server. The rules of 5.5 are drafted for the author: he confirms or amends them before `read` runs (the run
+itself does not depend on them).
+
+### 5.1 What Stage 0 and the author changed in the sketch
+
+- **The starting point (the author, 17:18 KST).** Both arms start from Google's **float** assistant
+  (`google/gemma-4-E2B-it-assistant`, E1's A1), the one whose loss on the deployed file Q3 measured (0.760), not from
+  the matched QAT assistant as the sketch had it. T4 holds (warm-started only from Google's assistants). Google's
+  QAT assistant is the reference to match or beat, the float assistant quantised after training (its T5 file,
+  Stage 0's `float-t5`) the baseline to beat: Stage 1 asks whether a public recipe recovers what Google's own QAT
+  recovered.
+- **Q3 is big** (4.8): the arms train against the mirror with T5's fake quantisation as the main line (4.3).
+- **K0-3 does not hold**: every speed-up of Stage 1 is labelled not lossless, and each drafted cell's exactness
+  against the plain run is described.
+- **The CPU**: the matched drafter costs there (0.868 at its best G, *computed*), so the registered speed readings are
+  the L4's; the CPU's cells are measured for T4's gate (5.5, U4) and described.
+
+### 5.2 Data (T6, T7; `chat_vpa/e2_qat_data.py`, `chat_vpa/e2_qat_rollouts.py`)
+
+- **Sources** (`e2_qat_stage1 data`; each looked up on the Hub, downloaded at that commit unless a finished download
+  is there, every LFS file hashed against the Hub's: `RUN/data.json`). English, E2's three: UltraChat-200K
+  `train_sft` (the first user turn; E1's download), databricks-dolly-15k (the instruction, then its context) and
+  CodeAlpaca-20k (the instruction, then its input; E2's downloads). Korean (T6): `MarkrAI/KoCommercial-Dataset` (the
+  instruction, then its input) and `nlpai-lab/kullm-v2` without its Dolly part (rows whose `id` is `dolly_{idx}`;
+  15,009 of its 152,630 rows, *reported* by the dataset's viewer; the instruction, then its input). A row qualifies
+  if its prompt is not blank, has at most 4,000 characters (English; E2's rule) or 2,000 (Korean: about as many
+  tokens), and is not the text of an IFEval or IFEval-Ko prompt (whitespace normalised; the development pair).
+  The sealed sets (No Robots, KITE, KoMT-Bench) are opened nowhere in Stage 1: they are other sources than every
+  training prompt, and no text of theirs is compared (E2's `no_robots` directory beside Dolly is not read).
+- **The mix** (`RUN/prompts`): 18% UltraChat, 13.5% Dolly, 13.5% CodeAlpaca (English 45%, E2's 40/30/30), 22.5%
+  KoCommercial, 22.5% kullm-v2 (Korean 45%), 5% English and 5% Korean format directives: a prompt of the same sources
+  (English: chat, instruction and code in turn; Korean: the two in turn) with a directive appended (English: E2's
+  twelve and one that asks for Korean, code prompts E2's four; Korean: twelve written for Stage 1, the Korean
+  counterparts of E2's, and one that asks for English; the file keeps them as escapes). Each source's qualifying rows
+  are taken in a seeded order of their own (D9), and the domains are interleaved by E2's deficit rule, so every prefix
+  of the mix holds these shares. 60,000 prompts are listed; the first 256 are the held-out set of the training
+  curves. `manifest.json` records every count of what each source left out, the rows the mix took, the directives and
+  every file's sha256.
+- **Rollouts** (`RUN/rollouts`): the engine's own greedy continuations of the deployed target: `llama-server` of
+  `b13002` (the CUDA build Stage 0 accepted) with Google's Q4_0 file, flash attention off, 32 slots of 3,072 tokens
+  served at once, the prompt as token ids in the chat template (thinking off), up to 1,024 new tokens, stopping at the
+  model's end-of-generation tokens (D13). A prompt longer than 2,047 tokens is left out and counted. The held-out
+  prompts first, then the training prompts in the mix's order, for **2.5 hours** (T7) of writing time; then no request
+  is started, the running ones finish, and what is written is a prefix of the mix. A batched decode can choose
+  another token than a single one at a near tie (K0-3 found such partings between the engine's own configurations):
+  a rollout is the engine's greedy continuation under batching, not token for token a plain cell's. Stored per
+  rollout: E1's fields (`prompt_ids`, `response_ids`, `stop_id`), its number, domain, language, source row, stop type
+  and decoded text. **Gate (T7): fewer than 6,000 training rollouts written when the writer ends: Stage 1 stops.** How
+  many 2.5 hours give is not predicted here (no batched rate of this engine was measured); the writer prints the
+  measured rate with every chunk.
+
+### 5.3 The two arms (T4, T5; `chat_vpa/e2_qat_train.py`)
+
+- **The target** is the mirror of Google's Q4_0 file (4.4), frozen, in bfloat16 as E1's trainer runs its target (S5,
+  S8), without llama.cpp's activation rules (D8).
+- **The drafter** starts from Google's float assistant and trains in float32, its forward pass T5's arithmetic with
+  every rounding passed straight through in the backward pass (D11): each matrix that T5's file stores in F16 has its
+  weight and its input rounded to float16; the token table, which is the drafter's output layer (tied; the drafter's
+  inputs are the target's embeddings), is Q4_0 of its float16 values, as `convert_hf_to_gguf.py --outtype f16` and
+  `llama-quantize --token-embedding-type q4_0 ... F16` make it, with its input in Q8_0 (the CPU's rule for a Q4_0
+  matrix; CUDA's Q8_1 rounds halves away from zero); one-dimensional weights stay float32. Which matrix is which comes
+  from Google's own T5 file of the float assistant (Stage 0's `float-t5`). **Start check:** before the first step,
+  every weight the forward pass uses must equal that file's dequantised tensor bit for bit, so step 0 is the
+  post-training-quantised baseline Q3 measured; a run whose start is not exact stops.
+- **What llama.cpp drafts** decides the loss and the curves: the best token over the whole vocabulary (the converter
+  drops the centroid layer), so the cluster term is off and the held-out curves read are `hit_overall_k` and
+  `overall_tokens_per_cycle_G`; the drafter's sliding layers see llama.cpp's W - 1 keys (4.4).
+- **`seq`**: E1's A2, Google's drafter unrolled over 4 depths on the accepted path (G <= 4 in the engine).
+  **`onepass`**: E1's A3-0 with 4 slots and `slot_input=add` (11.12 of `docs/e1.md`): one call drafts 4 tokens, slot j
+  taking x_q's embedding plus a learned code and a learned depth vector, both zero at the start, so every slot starts
+  as the float assistant's depth 1. It starts from the float assistant too (D10), so the two arms differ in their
+  drafting form only and train on the same rollouts in the same order for the same time.
+- **Optimisation**: E1's S8: AdamW (0.9, 0.999) at 1e-4 without weight decay, warm-up over 3% of the steps, cosine
+  decay to zero, gradients clipped at norm 1, batches of 16 rollouts, a seeded order per epoch (the same for both
+  arms), micro-batches halved on running out of GPU memory (the same gradient).
+- **The horizon (T7: 3 hours per arm, D12).** A timing run of 30 steps in a directory of its own measures the seconds
+  per step after the first 10 and one held-out evaluation; the run takes steps = (3 h x 3,600 x 0.9 - 4
+  evaluations) / seconds per step, at most 4 passes over the rollouts. A guard ends a run at 1.15 times its budget,
+  evaluates and saves (`training.json` says so). The final checkpoint is the one exported and measured
+  (agreement 3).
+
+### 5.4 Export, cells and counts (`chat_vpa/e2_qat_stage1.py`)
+
+- **Export** (`export`): each arm's final directory converted as Stage 0 converted Google's assistants (the pinned
+  converter to F16, then `llama-quantize --token-embedding-type q4_0 ... F16`: T5) and mirrored back. **Export check:**
+  the trained drafter's T5 forward pass against the mirror of its exported file, weight by weight; not exact: the
+  export stops. The one-pass arm's code and depth vectors stay in its `realiser.pt` (llama.cpp has no one-pass driver
+  without T4's patch; the counts read them from there).
+- **Cells** (each Stage 0's server: one slot, flash attention off, greedy, 512 new tokens; Stage 0's prompts):
+
+  | Cells | Device | Drafter (all at T5, on Google's Q4_0 file) | G | Prompts |
+  |---|---|---|---|---|
+  | `gpu/plain-1` | L4 | -- | -- | dev (64) |
+  | `gpu/qat-t5-g1..4` | L4 | Google's QAT assistant (the reference to match) | 1 to 4 | dev |
+  | `gpu/float-t5-g1..4` | L4 | Google's float assistant (the post-training-quantised baseline) | 1 to 4 | dev |
+  | `gpu/seq-t5-g1..4` | L4 | the sequential arm | 1 to 4 | dev |
+  | `gpu/plain-2` | L4 | -- | -- | dev, reverse order |
+  | `cpu/plain-1` | CPU, 4 threads | -- | -- | cpu (16) |
+  | `cpu/qat-t5-g1..4`, `cpu/seq-t5-g1..4` | CPU, 4 threads | Google's QAT assistant, the sequential arm | 1 to 4 | cpu |
+
+  Google's assistants are measured again in Stage 1's session (D14), so every comparison is within one session;
+  `gpu/plain-1` against Stage 0's `gpu/plain-1` is described (the reference reproduced across sessions).
+- **Counts** (`count`; float32, the CPU backend's activation rules: K0-4's setting): Google's two assistants, the
+  sequential arm and the one-pass arm, each at T5 on the mirror, along the L4's plain responses (`engine_walk`: the
+  server's accounting); and the sequential arm along its own `gpu/seq-t5-g4` cell, against the engine's counters (the
+  exported file's parity with the mirror; described).
+
+### 5.5 Readings (drafted 5 December 2026 for the author's confirmation)
+
+Read on point values, intervals (paired bootstrap over prompts, 10,000 draws, seed 0) reported beside them, except
+where a rule names an interval. "Accepted drafts per step" is A / V of 3 (the engine's counters).
+
+- **U1 (the arm beats its start).** The sequential arm's accepted drafts per step over the float assistant's at G = 4
+  on the L4 (*measured*): **holds if the interval's lower end is above 1.**
+- **U2 (Q3's gap recovered).** r = (a_seq - a_float) / (a_qat - a_float), the accepted drafts per step at G = 4 on the
+  L4 of the arm, the float assistant and Google's QAT assistant (*measured*; paired bootstrap): 0 at the float
+  assistant, 1 at Google's. Beside it the arm over Google's: it **matches** Google's QAT assistant if that ratio is at
+  least 0.95, and **beats** it if its interval's lower end is above 1.
+- **U3 (speed; described).** On each device, the arm at its best G over Google's QAT assistant at its best G, the
+  ratio of their rates (*measured*; best G by the point speed-up over plain).
+- **U4 (T4's one-pass gate).** On each device, the one-pass arm's predicted speed-up at G is tau_1p(G) / c_1p(G):
+  tau_1p its tokens per cycle counted on the mirror along the L4's plain responses, c_1p(G) = c(G) - (G - 1) x call
+  with c(G) and call the sequential arm's own cycle cost and call cost measured on that device (3; *predicted*).
+  **Holds on a device if its best prediction over G is at least 1.05 times the sequential arm's best measured
+  speed-up there**; T4's patch (under `scripts/ncp/`, T9) is built if it holds on the L4 or the CPU, and otherwise the
+  one-pass arm is reported by its count and its prediction. The same model applied to the sequential arm's own count
+  is shown beside it (how well it reproduces a measurement). On the CPU the model is optimistic: one call over G slots
+  computes G rows of the full-vocabulary output product, which dominates a drafter call there, where one sequential
+  call computes one.
+- **U5 (described).** U2's quantities per language.
+- **Verdict.** U1 not read: incomplete. **U1 does not hold: stop** (QAT on the engine's rollouts does not even improve
+  the float assistant on the deployed file). **U1 holds and r >= 0.5: go**, Stage 2's registration is drafted.
+  Otherwise partial: the author decides. Described beside it: every drafted cell's exactness against its plain run,
+  `plain-2`'s drift and reproducibility, the export's parity, the training curves and the rollouts' summary.
+
+### 5.6 What Stage 1 does not do
+
+It reads no sealed set and no IFEval or IFEval-Ko prompt beyond Stage 0's 32 of each, builds no llama.cpp patch
+(U4 decides), trains no target, and measures no laptop or phone. Its speed-ups are for llama.cpp `b13002`, one slot,
+flash attention off, greedy, 512 new tokens, on the L4 with the CUDA build Stage 0 accepted and on the server's CPU
+with 4 threads; none is carried to another runtime or device, and none is lossless (K0-3).
+
+### 5.7 Running it, and what comes back
+
+```bash
+bash scripts/ncp/e2_qat_stage1.sh dry      # the CPU only, about 2 minutes: the pipeline on stand-ins (5.8)
+bash scripts/ncp/e2_qat_stage1.sh          # tmux session e2-qat1: check, data, prompts, rollouts, seq, onepass,
+                                           # export, gpu, cpu, count, read
+bash scripts/ncp/e2_qat_stage1.sh show     # runs/e2-qat/stage1/stage1.md: what the author pastes back
+```
+
+*Predicted* time on the server: about 10.5 hours (the downloads a few minutes; the rollouts 2.5 h; each arm 3 h plus
+a timing run of a few minutes and the target's mirror, about 10 minutes each; the export minutes; the cells about 1.2
+hours, from Stage 0's registered per-token times of 5 to 10 ms on the L4 and 30 ms on the CPU; the counts about 20
+minutes). Every part is skipped once
+done and resumes where it stopped (the rollouts by their chunks, the arms from `last.pt`). Outputs under
+`runs/e2-qat/stage1/`: `data.json`, `prompts/`, `rollouts/` (`summary.json`, `gate.json`), `train/{seq,onepass}/`
+(timing, metrics, `final/`), `export/{seq,onepass}/` (the GGUF files, their mirror, `export.json`), `cells/`,
+`count.json`, `stage1.json` and `stage1.md`.
+
+### 5.8 The dry run (sandbox, 5 December 2026)
+
+`bash scripts/ncp/e2_qat_stage1.sh dry` runs the whole pipeline on the CPU on Stage 0's stand-ins (4.7) and five tiny
+sources: the mix (120 prompts and 16 held out), the rollouts in llama.cpp's CPU build with 4 slots, a timing run and
+a short run of each arm, both exports, the 23 cells with the CPU build standing in for the GPU build, the counts and
+the reading (1.5 minutes in the sandbox). It checks the code, not Gemma 4: the start check was exact for both arms
+(44 weights each: T5's fake quantisation is the converter's and `llama-quantize`'s arithmetic bit for bit on the
+stand-ins), both exports were exactly the trained forward pass, every cell finished, the one-pass arm was counted
+through its realiser, and the readings rendered (*measured* on the stand-ins; no number is about Gemma 4).
+`tests/test_e2_qat_stage1.py` runs a shorter dry run where llama.cpp is set up.
+
+### 5.9 Stage 2 (sketch; T3)
 
 If Stage 1 says go: a Korean-adapted quantised target, its own rollouts and matched drafters trained by Stage 1's
-recipe, and a protocol run on the sealed English and Korean sets.
+recipe, and a protocol run on the sealed English and Korean sets (with 300 held-out Korean prompts if KITE and
+KoMT-Bench hold fewer than 300, T6: drawn from rows of the Korean sources that Stage 1's mix did not list, which its
+`prompts/*.jsonl` record).
 
-## 6. What is built (5 December 2026)
+## 6. What is built (5 December 2026; Stage 1 the same evening)
 
 | Path | What |
 |---|---|
@@ -281,7 +469,12 @@ recipe, and a protocol run on the sealed English and Korean sets.
 | `chat_vpa/e2_qat_engine.py` | `llama-server` as the engine: command lines, requests, the counters (`/metrics`, the drafter's statistics line), one cell per server |
 | `chat_vpa/e2_qat_stage0.py` | the plan, `models`, `prompts`, `run`, `mirror` (`engine_walk`, llama.cpp's window), `read` (the gates), `show`, the stand-ins |
 | `scripts/ncp/e2_qat_stage0.sh` | Stage 0 in tmux (`setup`, `run`, `show`, `dry`) |
-| `tests/test_e2_qat_*.py` | the quantisers against gguf-py and per-block loops; GGUF reading and the mirror (through the converter where it is set up); the engine's parsers on llama.cpp's own lines; the plan, the walk, the window, the readings on a run set by hand, and the dry run end to end |
+| `chat_vpa/e2_qat_data.py` | Stage 1's mix (5.2): the five sources' readers (kullm-v2 without Dolly), each source's seeded order, E2's deficit interleave, the directives (Korean ones as escapes), the development pair left out, `manifest.json`; `--data` reads `data.json` |
+| `chat_vpa/e2_qat_rollouts.py` | the engine's rollouts (5.2): `llama-server` with many slots, the held-out prompts first, a time budget over every run of the writer, chunks in E1's format, resumable, the gate at 6,000 |
+| `chat_vpa/e2_qat_train.py` | the two arms (5.3): T5's fake quantisation (`quantisation_aware`, `t5_arithmetic`), the start check, E1's trainer with a guard, the horizon from a timing run |
+| `chat_vpa/e2_qat_stage1.py` | `data` (the sources at the Hub's commits), `export` (F16 and T5 files, their mirror, the export check), `cells`, `count`, `read` (U1 to U5), `show`, the dry run's sources |
+| `scripts/ncp/e2_qat_stage1.sh` | Stage 1 in tmux (`run`, `show`, `dry`) |
+| `tests/test_e2_qat_*.py` | the quantisers against gguf-py and per-block loops; GGUF reading and the mirror (through the converter where it is set up); the engine's parsers on llama.cpp's own lines; the plan, the walk, the window, the readings on a run set by hand, and the dry run end to end; for Stage 1, the mix's shares in every prefix, the sources' filters and orders, the writer's bookkeeping, T5's rounding and its gradient, the tie kept and trained, the start check, the wrapped output products, the horizon, U1 to U5 and the verdicts on runs set by hand, and Stage 1's dry run end to end |
 
 ## 7. Decision record
 
@@ -308,3 +501,37 @@ recipe, and a protocol run on the sealed English and Korean sets.
     code for this machine; the release's identity). Where `nvcc` is found, CUDA is the only GPU build tried; setup
     stops without a GPU build unless `GPU_BACKEND=none`; the dry run runs setup first and its L4 cells on the GPU
     build, so that the build and the GPU path are checked before the run.
+- **5 December 2026, 17:18 KST, the author:** Stage 0 finished on the server (4.8): go, not lossless (K0-3 no), K0-2
+  on the L4 (1.398x at G = 2, ratio 1.073), K0-4 (0.996 to 1.039), Q3 big (0.760; Korean 0.729 at G = 4). The CUDA
+  build took 8 minutes and lists the L4 as CUDA0; text-VPA's `.venv` had no `requests` (a dependency of gguf-py), and
+  he added it with uv. He asked to record Stage 0 here and in `CLAUDE.md`, and to build Stage 1 by T1 to T9 and D1
+  to D7: bilingual rollouts (2.5 h, stop below 6,000; up to 1,024 tokens; the development pair kept out, the sealed
+  sets unread), then, because Q3 is big, pilot QAT runs warm-started from the **float** assistant with Q4_0 block
+  fake quantisation and 8-bit inputs: a sequential run (3 h) and a one-pass run with 4 slots (A3-0; 3 h), the
+  mirror's count times the measured cost against the sequential arm (>= 5%) before T9's patch is opened, and an
+  evaluation against plain decoding, the post-training-quantised float assistant and Google's QAT assistant with
+  go / stop criteria here. Stage 1 is registered in Section 5.
+- **Deviation from 4.1 (5 December 2026):** gguf-py's dependency `requests` was not in text-VPA's `.venv`; setup now
+  adds any of gguf-py's dependencies that is missing (`requests`, `pyyaml`, `tqdm`) with the installer it used for
+  gguf-py, and says so. No other part of Stage 0 changes.
+- **5 December 2026, decided while building Stage 1 (agreement 7; U1 to U5 for the author's confirmation, 5.5):**
+  - D8. The target in training is the bfloat16 mirror without llama.cpp's activation rules: K0-4 read the mirror
+    with and without them (0.996 to 1.039), the L4's engine quantises activations by CUDA's rules, which the mirror
+    does not simulate anyway, and a bfloat16 target is E1's (S5). Counts use the float32 mirror with the CPU's rules
+    (K0-4's setting).
+  - D9. Each source's qualifying rows are taken in a seeded order of their own (`random.Random("0:<source>")`):
+    kullm-v2's ids name three origins, and a file that groups its rows by origin would give the mix's prefix one of
+    them. 60,000 prompts are listed so that the 2.5 h budget decides how many are rolled out; Korean prompts have at
+    most 2,000 characters (English 4,000, E2's rule), about as many tokens.
+  - D10. Both arms start from the float assistant (the author's request); the one-pass arm does not start from the
+    sequential arm (as E1's A3-0 started from A2, its D4), so that the two differ in their drafting form only, with the
+    same data, order and time.
+  - D11. T5's fake quantisation as in 5.3: float16 weights and inputs for F16 matrices, the table Q4_0 of its float16
+    values with the output product's input in Q8_0, the cluster term off, llama.cpp's window; the start check and the
+    export check must be exact, or the run or the export stops.
+  - D12. The horizon: a timing run of 30 steps, 90% of the 3 hours for steps less 4 held-out evaluations, at most 4
+    passes over the rollouts, a guard at 1.15 times the budget.
+  - D13. Rollouts with 32 slots of 3,072 tokens (prompts up to 2,047 tokens), the server's log at warning level, a
+    failed request tried once more; the gate counts the training rollouts written when the writer ends.
+  - D14. Stage 1's cells measure Google's two assistants again in its own session (not Stage 0's cells), the float
+    assistant on the L4 only; the CPU's cells are measured for U4 and described.
