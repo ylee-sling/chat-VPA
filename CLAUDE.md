@@ -99,8 +99,10 @@ drafter with QAT on an open quantised runtime. The author confirmed T1 to T9 on 
 table in Q4_0 and the rest in F16 (T5), a 45/45/10 English, Korean and format-directive mix, IFEval and IFEval-Ko for
 development, No Robots and KITE / KoMT-Bench sealed. Stage 0 (no training) is registered and built, and ran end to end
 on tiny stand-ins in the sandbox (the accounting exact; with flash attention on, the CPU build's greedy output depended
-on the server's request history, so every cell runs with it off): `bash scripts/ncp/e2_qat_stage0.sh`, then `show`.
-It has not run on the server. Stage 1 is a sketch and is not built. `e0` and `e2-dflash` (`fc8303a`) are not touched
+on the server's request history, so every cell runs with it off). Its first try on the server stopped at gguf-py's
+installation (the `.venv` has no pip); setup now uses uv there, and compiles llama.cpp with CUDA 13.0 for the L4
+(`nvcc` at `/usr/local/cuda/bin`; no NVIDIA Vulkan driver): `bash scripts/ncp/e2_qat_stage0.sh dry`, then the script
+alone, then `show`. It has not run on the server. Stage 1 is a sketch and is not built. `e0` and `e2-dflash` (`fc8303a`) are not touched
 from this branch.**
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
@@ -171,7 +173,7 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_qat_gguf.py` | | GGUF files in Transformers: inventories, the pinned converter's names (`gguf_name`), dequantised tensors in chunks of rows, `mirror_weights` (refused if incomplete), `mirror_drafter`, `engine_types`, `compare_checkpoint` (Google's Q4_0 blocks against Q4_0 of a float checkpoint) |
 | `chat_vpa/e2_qat_engine.py` | | `llama-server` as the engine: one cell per server (`ServerConfig`, `command`: one slot, no prompt cache, flash attention off, metrics, trace log), greedy requests on token ids, the counters (`/metrics`, the drafter's `statistics draft-mtp` line), `run_cell` |
 | `chat_vpa/e2_qat_stage0.py` | | Stage 0 (`docs/e2_qat.md`, Section 4): the plan of 35 cells, `models` (the Hub's ids and commits, downloads, sha256 against the Hub, conversions), `prompts` (32 IFEval and 32 IFEval-Ko), `run`, `mirror` (`count_mirror`, `engine_walk`: the server's accounting; `llama_visibility`: its sliding window), `read` (K0-1 to K0-4, Q3), `show`, `build_tiny` (the dry run's stand-ins) |
-| `scripts/ncp/e2_qat_stage0.sh` | | Stage 0 in tmux (session e2-qat): `setup` (llama.cpp `b13002` under `runs/assets/llama.cpp`: the source, the CPU build, a CUDA build from the source if nvcc exists else the release's Vulkan build; gguf-py into the `.venv` with `--no-deps`), `models`, `prompts`, `gpu`, `cpu`, `mirror`, `read`; `show`; `dry` (the pipeline on stand-ins with the CPU build) |
+| `scripts/ncp/e2_qat_stage0.sh` | | Stage 0 in tmux (session e2-qat): `setup` (llama.cpp `b13002` under `runs/assets/llama.cpp`: the source, the CPU build, a CUDA build from the source for sm_89 if nvcc is found, else the release's Vulkan build, and a stop without either; gguf-py into the `.venv` with `--no-deps`, by pip or uv), `models`, `prompts`, `gpu`, `cpu`, `mirror`, `read`; `show`; `dry` (setup, then the pipeline on stand-ins: the L4's cells on the GPU build, the CPU's on the CPU build) |
 | `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 1 and 2 as a sketch, the decision record |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
@@ -269,9 +271,10 @@ ruff check .                            # must pass
   `runs/assets/` and adds `pyarrow` to text-VPA's `.venv` if it is missing. Training and every PyTorch
   measurement still run in text-VPA's `.venv`; a foreign runtime runs with its home under `runs/assets/home`.
   **E2 Track 2 (T8, the author's decision of 5 December 2026):** `scripts/ncp/e2_qat_stage0.sh setup` places llama.cpp
-  `b13002` under `runs/assets/llama.cpp` (its source, the release's CPU build, and a GPU build) and installs gguf-py
-  from that source into text-VPA's `.venv` with `--no-deps` (it pins nothing). A patch of llama.cpp lives under
-  `scripts/ncp/` (T9).
+  `b13002` under `runs/assets/llama.cpp` (its source, the release's CPU build, and a GPU build: CUDA 13.0's `nvcc` is at
+  `/usr/local/cuda/bin`, not on the PATH) and installs gguf-py from that source into text-VPA's `.venv` with
+  `--no-deps` (it pins nothing). That `.venv` was made by uv and has no pip: the script uses `~/.local/bin/uv` there,
+  with no cache outside `runs/`. A patch of llama.cpp lives under `scripts/ncp/` (T9).
 - The system Python 3.10 carries ROS 2 Humble: every script unsets `PYTHONPATH PYTHONHOME PYTHONSTARTUP
   VIRTUAL_ENV CONDA_PREFIX` and sets `PYTHONNOUSERSITE=1`; one-off commands run as
   `env -u PYTHONPATH ~/text-VPA/.venv/bin/python ...`.
@@ -462,6 +465,11 @@ C9).
 - **The engine is llama.cpp `b13002` (`e339c7d`) and nothing else** (T1): its converter and gguf-py from the pinned
   clone, its release builds (or a CUDA build of the same source). A speed-up names the build (CPU, Vulkan or CUDA),
   the device and the thread count, and is never carried to another runtime.
+- **The L4's build is compiled from the pinned source with CUDA** (`docs/e2_qat.md`, 4.1 and D7): Unix Makefiles,
+  `CMAKE_CUDA_ARCHITECTURES=89-real`, `GGML_CUDA_FA=OFF` (every cell runs with `-fa off`), `GGML_NATIVE=ON`, no NCCL or
+  OpenSSL, and the release's identity passed as `LLAMA_BUILD_NUMBER` and `LLAMA_BUILD_COMMIT` (a build of a shallow
+  clone would report build 1 and a 7-digit commit). Where `nvcc` is found nothing else is tried, and setup stops
+  without a GPU build unless `GPU_BACKEND=none`.
 - **Every server runs with flash attention off** (`-fa off`), one slot, no prompt cache, no context checkpoints: with
   flash attention on, the CPU build's greedy output for a prompt depended on the requests served before it (measured
   on the stand-ins), so no plain run would be a reference. `plain-2` serves the prompts in reverse order to check the

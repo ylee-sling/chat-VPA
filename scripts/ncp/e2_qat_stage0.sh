@@ -10,14 +10,19 @@
 #   bash scripts/ncp/e2_qat_stage0.sh run      the same in the foreground
 #   bash scripts/ncp/e2_qat_stage0.sh show     the reading (what the author pastes back), or where the run stands
 #   bash scripts/ncp/e2_qat_stage0.sh setup    only the first part (llama.cpp and gguf-py)
-#   bash scripts/ncp/e2_qat_stage0.sh dry      the whole pipeline on tiny stand-ins with the CPU binary, in the
-#                                              foreground (runs/e2-qat-dry; no model download, no GPU): it checks the
-#                                              code and measures nothing
+#   bash scripts/ncp/e2_qat_stage0.sh dry      in the foreground: setup (the one-time CUDA build included), then the
+#                                              whole pipeline on tiny stand-ins (runs/e2-qat-dry; no model download):
+#                                              the L4's cells with the GPU build, the CPU's with the CPU build, the
+#                                              mirror on the CPU; it checks the code and the builds, and measures nothing
 #
 # Its parts (PARTS), in this order, each skipped once done (a cell that stops is run again whole):
 #   setup    llama.cpp at b13002 under ASSETS/llama.cpp: the source (its converter), the release's CPU build, and a
-#            GPU build: compiled from the source with CUDA if nvcc is found, else the release's Vulkan build on the
-#            NVIDIA driver (T8); then gguf-py from that source added to text-VPA's .venv (--no-deps: it pins nothing)
+#            GPU build (T8): compiled from the source with CUDA if nvcc is found (PATH, CUDA_HOME/bin or
+#            /usr/local/cuda/bin; Unix Makefiles, sm_89 only, flash-attention kernels off, the CPU code for this
+#            machine; about 10 minutes, once, log in ASSETS/llama.cpp/build-cuda.log), else the release's Vulkan
+#            build on the NVIDIA driver; it stops if there is neither (GPU_BACKEND=none runs without the L4). Then
+#            gguf-py from that source added to text-VPA's .venv with --no-deps (it pins nothing): with pip, or with
+#            uv where the .venv has no pip
 #   models   the Hub's repositories looked up (canonical id, commit, files), the downloads (E1's are reused as they
 #            are), every LFS file's sha256 against the Hub's, the conversions (the float target to BF16 and Q4_K_M,
 #            each assistant to F16 and T5), Google's Q4_0 file against its float QAT checkpoint (QAT_WEIGHTS=1,
@@ -30,10 +35,11 @@
 #
 # Variables (defaults in brackets): RUN [runs/e2-qat/stage0]   ASSETS [runs/assets]   LLAMA [ASSETS/llama.cpp]
 # PARTS ["setup models prompts gpu cpu mirror read"]   THREADS [4]   QAT_WEIGHTS [1]   GPU_BACKEND [auto: cuda if nvcc
-# is found, else vulkan; or none]   N_PREDICT [512]   SYNTH_PREDICT [256]   SESSION [e2-qat]   HF_TOKEN, if the Hub
-# asks for one. For the dry run: DRY [runs/e2-qat-dry]. Never shuts the server down. Do not git pull while it runs.
+# is found, else vulkan; or cuda, vulkan, none]   CUDA_HOME [/usr/local/cuda]   N_PREDICT [512]   SYNTH_PREDICT [256]
+# SESSION [e2-qat]   HF_TOKEN, if the Hub asks for one. For the dry run: DRY [runs/e2-qat-dry]. Never shuts the
+# server down. Do not git pull while it runs.
 set -euo pipefail
-PASS_VARS="RUN ASSETS LLAMA PARTS THREADS QAT_WEIGHTS GPU_BACKEND N_PREDICT SYNTH_PREDICT SESSION NVIDIA_ICD"
+PASS_VARS="RUN ASSETS LLAMA PARTS THREADS QAT_WEIGHTS GPU_BACKEND CUDA_HOME N_PREDICT SYNTH_PREDICT SESSION NVIDIA_ICD"
 # shellcheck source=scripts/ncp/env.sh
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
@@ -63,7 +69,7 @@ STAGE0=(-m chat_vpa.e2_qat_stage0)
 online() {
   # Downloads only: the Hub's caches stay under runs/assets, pip keeps no cache.
   export HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 HF_HUB_CACHE="$ASSETS/hub-cache" HF_XET_CACHE="$ASSETS/hub-cache/xet"
-  export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+  export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 UV_NO_CACHE=1
 }
 
 # fetch_release <dir> <asset>: one of the release's archives, extracted into LLAMA/<dir> (its top folder dropped).
@@ -90,30 +96,51 @@ version_of() {
   LD_LIBRARY_PATH="$1" "$1/llama-server" --version 2>&1 | sed -n 's/^version: //p' | head -n 1
 }
 
-# cuda_build: llama.cpp compiled from the pinned source with CUDA for the L4 (sm_89), if nvcc, cmake and g++ exist.
+# find_nvcc: the CUDA compiler, on PATH, under CUDA_HOME or under /usr/local/cuda (printed; nothing if none).
+find_nvcc() {
+  local candidate
+  for candidate in "$(command -v nvcc || true)" "${CUDA_HOME:+$CUDA_HOME/bin/nvcc}" /usr/local/cuda/bin/nvcc; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# cuda_build: llama.cpp compiled from the pinned source with CUDA for the L4 alone (sm_89, device code only), with
+# Unix Makefiles (no ninja), the flash-attention kernels left out (every cell runs with -fa off; with them out, the
+# build is much shorter and no context can choose them) and the CPU code compiled for this machine. It reports the
+# release's version (build 13002, commit e339c7d31). GPU_DIR is set to its directory.
 cuda_build() {
-  local nvcc
-  nvcc="$(command -v nvcc || true)"
-  if [[ -z "$nvcc" && -x /usr/local/cuda/bin/nvcc ]]; then nvcc=/usr/local/cuda/bin/nvcc; fi
-  if [[ -z "$nvcc" ]]; then
-    log "no nvcc: the GPU build is not compiled from the source"
+  local nvcc build="$LLAMA/build-cuda" blog="$LLAMA/build-cuda.log" tool started
+  nvcc="$(find_nvcc)" || { log "no nvcc (PATH, CUDA_HOME/bin, /usr/local/cuda/bin)"; return 1; }
+  for tool in cmake make g++; do
+    command -v "$tool" >/dev/null || { log "nvcc is at $nvcc, but $tool is missing"; return 1; }
+  done
+  if [[ ! -x "$build/bin/llama-server" || ! -x "$build/bin/llama-quantize" ]]; then
+    log "compiling llama.cpp $TAG with CUDA $("$nvcc" --version | sed -n 's/.*release \([0-9.]*\).*/\1/p') ($nvcc) for sm_89," \
+      "$(nproc) jobs; about 10 minutes, once (log: $blog)"
+    started=$SECONDS
+    if ! PATH="$(dirname "$nvcc"):$PATH" CUDACXX="$nvcc" cmake -S "$LLAMA/src" -B "$build" -G "Unix Makefiles" \
+          -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="$nvcc" -DCMAKE_CUDA_ARCHITECTURES=89-real \
+          -DGGML_CUDA_FA=OFF -DGGML_CUDA_NCCL=OFF -DGGML_NATIVE=ON -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
+          -DLLAMA_BUILD_EXAMPLES=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_NUMBER="${TAG#b}" -DLLAMA_BUILD_COMMIT="${COMMIT:0:9}" \
+          > "$blog" 2>&1 \
+        || ! PATH="$(dirname "$nvcc"):$PATH" cmake --build "$build" --parallel "$(nproc)" \
+          --target llama-server llama-quantize >> "$blog" 2>&1; then
+      log "the CUDA build failed; the last lines of $blog:"
+      tail -n 25 "$blog"
+      return 1
+    fi
+    log "the CUDA build took $(( (SECONDS - started + 30) / 60 )) min"
+  fi
+  if ! LD_LIBRARY_PATH="$build/bin" "$build/bin/llama-server" --list-devices 2>&1 | grep -q "CUDA0"; then
+    log "the CUDA build lists no CUDA device:"
+    LD_LIBRARY_PATH="$build/bin" "$build/bin/llama-server" --list-devices 2>&1 | tail -n 8
     return 1
   fi
-  if ! command -v cmake >/dev/null || ! command -v g++ >/dev/null; then
-    log "nvcc is at $nvcc, but cmake or g++ is missing"
-    return 1
-  fi
-  if [[ ! -x "$LLAMA/cuda/llama-server" ]]; then
-    log "compiling llama.cpp $TAG with CUDA ($nvcc, sm_89); a few minutes"
-    cmake -S "$LLAMA/src" -B "$LLAMA/build-cuda" -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 \
-      -DCMAKE_CUDA_COMPILER="$nvcc" -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release >/dev/null \
-      && cmake --build "$LLAMA/build-cuda" -j "$(nproc)" --target llama-server llama-quantize >/dev/null || return 1
-    rm -rf "$LLAMA/cuda"
-    cp -r "$LLAMA/build-cuda/bin" "$LLAMA/cuda"
-    find "$LLAMA/build-cuda" -name '*.so*' -exec cp -P {} "$LLAMA/cuda/" \; 2>/dev/null || true
-  fi
-  LD_LIBRARY_PATH="$LLAMA/cuda" "$LLAMA/cuda/llama-server" --list-devices 2>&1 | grep -q "CUDA0" || {
-    log "the CUDA build lists no CUDA device"; return 1; }
+  GPU_DIR="$build/bin"
 }
 
 # vulkan_release: the release's Vulkan build, accepted only if it sees the L4 through the NVIDIA driver.
@@ -134,6 +161,29 @@ vulkan_release() {
     tail -n 8 <<< "$devices"
     return 1
   fi
+  GPU_DIR="$LLAMA/vulkan"
+}
+
+# install_gguf: gguf-py from the pinned source into text-VPA's .venv, without its dependencies (T8). That .venv was
+# made by uv and has no pip on the server: pip where there is one, else uv (on PATH or in ~/.local/bin).
+install_gguf() {
+  local want have uv
+  want="$(sed -n 's/^version = "\(.*\)"/\1/p' "$LLAMA/src/gguf-py/pyproject.toml" | head -n 1)"
+  have="$("$PY" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>/dev/null || true)"
+  if [[ "$have" == "$want" ]]; then
+    return 0
+  fi
+  log "adding gguf $want (llama.cpp's gguf-py at $TAG, --no-deps: it pins nothing)" \
+    "to $("$PY" -c 'import sys; print(sys.prefix)')"
+  if "$PY" -m pip --version >/dev/null 2>&1; then
+    "$PY" -m pip install -q --no-deps "$LLAMA/src/gguf-py" || die "pip could not install gguf-py"
+    return 0
+  fi
+  uv="$(command -v uv || true)"
+  if [[ -z "$uv" && -x "$HOME/.local/bin/uv" ]]; then uv="$HOME/.local/bin/uv"; fi
+  [[ -n "$uv" ]] || die "$PY has no pip and uv is not found (PATH, ~/.local/bin): gguf-py cannot be installed"
+  log "  with $uv (the .venv has no pip)"
+  "$uv" pip install -q --python "$PY" --no-deps "$LLAMA/src/gguf-py" || die "uv could not install gguf-py"
 }
 
 setup() {
@@ -155,29 +205,30 @@ setup() {
   [[ "$(version_of "$LLAMA/cpu")" == *"commit ${COMMIT:0:9}"* ]] \
     || die "the CPU build reports '$(version_of "$LLAMA/cpu")', not commit ${COMMIT:0:9}"
   local gpu="none" gpu_dir=""
+  GPU_DIR=""
   case "$GPU_BACKEND" in
-    auto)   if cuda_build; then gpu=cuda; elif vulkan_release; then gpu=vulkan; fi ;;
-    cuda)   cuda_build && gpu=cuda ;;
-    vulkan) vulkan_release && gpu=vulkan ;;
+    auto)   if find_nvcc >/dev/null; then
+              if cuda_build; then gpu=cuda; fi              # nvcc is there: CUDA or nothing (no silent Vulkan)
+            elif vulkan_release; then
+              gpu=vulkan
+            fi ;;
+    cuda)   if cuda_build; then gpu=cuda; fi ;;
+    vulkan) if vulkan_release; then gpu=vulkan; fi ;;
     none)   ;;
     *)      die "GPU_BACKEND must be auto, cuda, vulkan or none" ;;
   esac
   if [[ "$gpu" != none ]]; then
-    gpu_dir="$LLAMA/$gpu"
-    [[ "$(version_of "$gpu_dir")" == *"commit ${COMMIT:0:9}"* ]] \
+    gpu_dir="$GPU_DIR"
+    # A build from the source reports the commit's first 7 digits unless told the release's (cuda_build tells it).
+    [[ "$(version_of "$gpu_dir")" == *"commit ${COMMIT:0:7}"* ]] \
       || die "the $gpu build reports '$(version_of "$gpu_dir")', not commit ${COMMIT:0:9}"
-    log "GPU: the $gpu build in $gpu_dir"
+    log "GPU: the $gpu build in $gpu_dir ($(version_of "$gpu_dir"))"
+  elif [[ "$GPU_BACKEND" == none ]]; then
+    log "GPU_BACKEND=none: no GPU build (the L4's cells, where K0-4 and Q3 are read, will not run)"
   else
-    log "no GPU build: the L4's cells will not run (K0-4 and Q3 are read on the L4)"
+    die "no GPU build (the lines above say why); Stage 0 reads K0-4 and Q3 on the L4. GPU_BACKEND=none runs without it"
   fi
-  local want have
-  want="$(sed -n 's/^version = "\(.*\)"/\1/p' "$LLAMA/src/gguf-py/pyproject.toml" | head -n 1)"
-  have="$("$PY" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>/dev/null || true)"
-  if [[ "$have" != "$want" ]]; then
-    log "adding gguf $want (llama.cpp's gguf-py at $TAG, --no-deps: it pins nothing)" \
-      "to $("$PY" -c 'import sys; print(sys.prefix)')"
-    "$PY" -m pip install -q --no-deps "$LLAMA/src/gguf-py" || die "could not install gguf-py"
-  fi
+  install_gguf
   "$PY" -c "import gguf, numpy, yaml, tqdm, requests, safetensors" \
     || die "gguf-py or one of its dependencies (numpy, pyyaml, tqdm, requests) or safetensors is missing in $PY"
   "$PY" "$LLAMA/src/convert_hf_to_gguf.py" --help >/dev/null || die "llama.cpp's converter does not start in $PY"
@@ -298,17 +349,16 @@ run_all() {
 # without a GPU build if they are missing).
 dry() {
   check_python
-  if [[ ! -f "$LLAMA/backend.json" || ! -f "$LLAMA/src/convert_hf_to_gguf.py" ]]; then
-    GPU_BACKEND=none setup
-  fi
+  setup                                       # idempotent: what is in place is checked, not fetched or built again
   rm -rf "$DRY"
   mkdir -p "$RUN"
   "$PY" - "$LLAMA/backend.json" "$RUN/backend.json" <<'PYEOF'
 import json, sys
 backend = json.load(open(sys.argv[1]))
 cpu = backend["cpu"]
-json.dump({"cpu": cpu, "gpu": {**cpu, "stands_in": "the CPU build in place of the GPU build (dry run)"}},
-          open(sys.argv[2], "w"), indent=2)
+gpu = backend.get("gpu") or {**cpu, "stands_in": "the CPU build in place of a GPU build (dry run, GPU_BACKEND=none)"}
+json.dump({"cpu": cpu, "gpu": gpu}, open(sys.argv[2], "w"), indent=2)
+print(f"dry run: the L4's cells with the {gpu['backend']} build, the CPU's with the cpu build")
 PYEOF
   "$PY" "${STAGE0[@]}" models --tiny --assets "$DRY/assets" --llama "$LLAMA" --out "$RUN/models.json"
   "$PY" "${STAGE0[@]}" prompts --assets "$DRY/assets" --models "$RUN/models.json" --out "$RUN/prompts.jsonl"

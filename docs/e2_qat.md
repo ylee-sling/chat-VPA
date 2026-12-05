@@ -76,14 +76,21 @@ for a custom or Korean-adapted quantised target, and not audited bilingual E2B s
 
 - **llama.cpp** (`setup`): a shallow clone of tag `b13002` under `runs/assets/llama.cpp/src` (its commit checked
   against T1; the converter and gguf-py come from it); the release's CPU build (`llama-b13002-bin-ubuntu-x64`,
-  built on Ubuntu 22.04 like the server; its runtime picks the CPU variant); the GPU build: compiled from the source
-  with CUDA for sm_89 if `nvcc`, `cmake` and `g++` exist, else the release's Vulkan build
-  (`llama-b13002-bin-ubuntu-vulkan-x64`) run on the NVIDIA driver (`VK_DRIVER_FILES` set to its ICD), each accepted
-  only if `llama-server --list-devices` lists the L4 and `--version` reports `e339c7d`. The server has no `nvcc`
-  (`docs/e1.md`, 2.1), so the GPU build is expected to be Vulkan. The CUDA release archive is built on Ubuntu 24.04
-  and is not used. `backend.json` records each build's directory, version, devices and archive checksums. gguf-py
-  0.19.0 is installed from the clone into text-VPA's `.venv` with `--no-deps` (it pins nothing; its dependencies
-  numpy, pyyaml, tqdm and requests are already there).
+  built on Ubuntu 22.04 like the server; its runtime picks the CPU variant); and a GPU build. The server has CUDA
+  13.0's `nvcc` at `/usr/local/cuda/bin`, `cmake` without `ninja`, and no NVIDIA Vulkan driver file (*reported* by
+  the author's probe of 5 December 2026; `docs/e1.md` 2.1 had found no `nvcc`, which is not on the PATH). So the GPU
+  build is llama.cpp compiled from the pinned source with CUDA: Unix Makefiles, device code for sm_89 only
+  (`89-real`), the flash-attention kernels left out (`GGML_CUDA_FA=OFF`: every cell runs with `-fa off`, and with
+  them out no context can choose them), the CPU code for this machine (`GGML_NATIVE=ON`), no NCCL, no OpenSSL, and
+  the release's identity (build 13002, commit `e339c7d31`); about 10 minutes, once (*predicted*), its log in
+  `runs/assets/llama.cpp/build-cuda.log`. Where no `nvcc` is found (PATH, `CUDA_HOME/bin`, `/usr/local/cuda/bin`),
+  the release's Vulkan build is tried on the NVIDIA driver (`VK_DRIVER_FILES`); the CUDA release archive is built on
+  Ubuntu 24.04 and is not used. A build is accepted only if `llama-server --list-devices` lists the L4 and
+  `--version` reports the commit. Without a GPU build setup stops (Stage 0 reads K0-4 and Q3 on the L4;
+  `GPU_BACKEND=none` runs the CPU's cells alone). `backend.json` records each build's directory, version and
+  devices. gguf-py 0.19.0 is installed from the clone into text-VPA's `.venv` with `--no-deps` (it pins nothing; its
+  dependencies numpy, pyyaml, tqdm and requests are already there): with pip, or with `uv pip install --python`
+  where the `.venv` has no pip, as on the server (uv writes no cache outside `runs/`).
 - **Files** (`models`). Every repository is looked up on the Hub first (canonical id, commit, files with the sha256
   of each LFS file), downloaded at that commit, and every LFS file it holds is hashed against the Hub's
   (`models.json`); a directory E1 downloaded (`.complete` marker) is used as it is and hashed the same way, never
@@ -225,11 +232,12 @@ Outputs under `runs/e2-qat/stage0/`: `models.json` (repositories, commits, hashe
 
 ### 4.7 The dry run (sandbox, 5 December 2026)
 
-`bash scripts/ncp/e2_qat_stage0.sh dry` runs the whole pipeline on stand-ins (`e2_qat_stage0.build_tiny`): a
-7-block Gemma 4 with E2B's features in the layout llama.cpp supports, converted, quantised to Q4_0, BF16 and Q4_K_M
-by the pinned tools; two assistants of Google's shape whose drafts depend on their input token alone (one copies
-it; the other is the same with noise in its table); 8 English and 8 Korean requests; the CPU build standing in for
-the GPU build; 96 new tokens; the mirror on the CPU. It checks the code, not Gemma 4: every cell finished, the
+`bash scripts/ncp/e2_qat_stage0.sh dry` runs setup (the CUDA build included, so that a failed build stops before
+the run) and then the whole pipeline on stand-ins (`e2_qat_stage0.build_tiny`): a 7-block Gemma 4 with E2B's
+features in the layout llama.cpp supports, converted, quantised to Q4_0, BF16 and Q4_K_M by the pinned tools; two
+assistants of Google's shape whose drafts depend on their input token alone (one copies it; the other is the same
+with noise in its table); 8 English and 8 Korean requests; the L4's cells on the GPU build (in the sandbox, which
+has no GPU, the CPU build stood in for it); 96 new tokens; the mirror on the CPU. It checks the code, not Gemma 4: every cell finished, the
 gates were read, the mirror's accepted drafts per step equalled the engine's exactly for every drafter and G
 (parity 1.000: the stand-ins' drafts do not depend on the arithmetic, so this checks the accounting and the
 mapping, not the arithmetic), and the readings rendered. It also found the history dependence with flash
@@ -291,3 +299,12 @@ recipe, and a protocol run on the sealed English and Korean sets.
   - D6. The Hub's files are taken at the commit looked up at run time and hashed against the Hub; E1's downloads
     are reused without re-downloading; the 10.2 GB float QAT checkpoint is downloaded only to describe Google's
     Q4_0 file (skipped if it would leave less than 30 GiB free).
+- **5 December 2026, 12:07 KST, the author:** the server's dry run stopped at gguf-py's installation (text-VPA's
+  `.venv` was made by uv and has no pip); his probe found CUDA 13.0's `nvcc` at `/usr/local/cuda/bin`, `cmake`
+  without `ninja`, `libvulkan` with Mesa's drivers only and no NVIDIA Vulkan driver file. He asked for gguf-py
+  through uv where pip is missing and for llama.cpp's CUDA backend built with Make for sm_89.
+- **5 December 2026, decided while building (agreement 7):**
+  - D7. The CUDA build as in 4.1 (`89-real`: the L4's device code only; the flash-attention kernels out; the CPU
+    code for this machine; the release's identity). Where `nvcc` is found, CUDA is the only GPU build tried; setup
+    stops without a GPU build unless `GPU_BACKEND=none`; the dry run runs setup first and its L4 cells on the GPU
+    build, so that the build and the GPU path are checked before the run.
