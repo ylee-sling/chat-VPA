@@ -63,6 +63,12 @@ STAGE0="$(runs_dir "${STAGE0:-runs/e2-qat/stage0}")"
 STAGE1="$(runs_dir "${STAGE1:-runs/e2-qat/stage1}")"
 ASSETS="$(runs_dir "${ASSETS:-runs/assets}")"
 LLAMA="$(runs_dir "${LLAMA:-$ASSETS/llama.cpp}")"
+# The sealed sets' downloads. The dry run's stand-ins go to a directory of its own: its first version wrote them
+# into the real one, beside E2's No Robots and in place of KITE and KoMT-Bench (docs/e2_qat.md, 6.11).
+SEALED_ASSETS="$ASSETS"
+if [[ "$ACTION" == dry ]]; then
+  SEALED_ASSETS="$DRY/assets"
+fi
 PARTS="${PARTS:-check prompts sft merge quantize fmt rollouts train export bcells count sealed read bundle}"
 OFFICE_SFT="${OFFICE_SFT:-6000}"
 REPLAY="${REPLAY:-6000}"
@@ -109,13 +115,12 @@ check() {
   local base
   base="$("$PY" "${STAGE2[@]}" base --stage0 "$STAGE0")" || die "the base checkpoint is missing"
   log "base checkpoint: $base"
-  if [[ ! -f "$RUN/target/custom-Q4_0-quantize.json" ]]; then
-    local free
-    free="$(df -BG --output=avail "$RUN" | tail -n 1 | tr -dc '0-9')"
-    [[ "${free:-0}" -ge "$MIN_FREE_GB" ]] \
-      || die "${free} GB free under $RUN; the merge and the conversion need about $MIN_FREE_GB (MIN_FREE_GB)"
-    log "free disk: ${free} GB"
-  fi
+  # The merge and the conversion need MIN_FREE_GB; once the custom file is written, the rest needs about 8 GB.
+  local free need="$MIN_FREE_GB"
+  [[ -f "$CUSTOM" ]] && need=8
+  free="$(df -BG --output=avail "$RUN" | tail -n 1 | tr -dc '0-9')"
+  [[ "${free:-0}" -ge "$need" ]] || die "${free} GB free under $RUN; the parts left need about $need GB"
+  log "free disk: ${free} GB (the parts left need about $need GB)"
 }
 
 prompts() {
@@ -161,7 +166,9 @@ merge() {
   "$PY" "${TARGET[@]}" merge --base "$base" --run "$RUN/target/sft" --out "$RUN/target/merged"
 }
 
-# quantize [options...]: the custom file at the stock file's types; status 3 if B0 does not hold.
+# quantize [options...]: the custom file at the stock file's types (a custom file already written is kept, and a
+# tensor that llama-quantize left in BF16 where the stock file holds F16 is cast in place); status 3 if B0 does not
+# hold.
 quantize() {
   if [[ ! -f "$RUN/target/custom-Q4_0-quantize.json" ]]; then
     local stock
@@ -241,7 +248,7 @@ count_mirror() {
 # sealed [cell options...]: the sealed sets, their prompt file (written once), plan a.
 sealed() {
   if [[ ! -f "$RUN/sealed/sources.json" ]]; then
-    ( online; "$PY" "${STAGE2[@]}" sources --assets "$ASSETS" --out "$RUN/sealed/sources.json" \
+    ( online; "$PY" "${STAGE2[@]}" sources --assets "$SEALED_ASSETS" --out "$RUN/sealed/sources.json" \
         ${SOURCES_EXTRA[@]+"${SOURCES_EXTRA[@]}"} ) || return $?
   fi
   "$PY" "${STAGE2[@]}" sealed --run "$RUN" --stage0 "$STAGE0" --stage1 "$STAGE1" --sources "$RUN/sealed/sources.json" \
@@ -319,7 +326,8 @@ run_all() {
 # dry: Stage 2 on tiny stand-ins, on the CPU, on top of Stage 1's dry run (run first if it is missing), with
 # llama.cpp's CPU build standing in for the GPU build: a few SFT steps, the merge and the quantisation, every gate
 # read but none stopping the dry run, short rollouts, a timing run and a few steps of the arm, its export, every
-# cell with short responses, the counts, the sealed stand-ins, the reading and the bundle. It needs Stage 0's setup.
+# cell with short responses, the counts, the sealed stand-ins (under DRY/assets, never the real assets: an earlier
+# dry run's stand-ins found there are removed first), the reading and the bundle. It needs Stage 0's setup.
 dry() {
   check_python
   [[ -f "$LLAMA/backend.json" ]] || die "$LLAMA/backend.json is missing: bash scripts/ncp/e2_qat_stage0.sh setup"
@@ -327,8 +335,11 @@ dry() {
     log "Stage 1's dry run first"
     DRY="$DRY" bash scripts/ncp/e2_qat_stage1.sh dry
   fi
-  rm -rf "$RUN"
+  [[ "$SEALED_ASSETS" != "$ASSETS" ]] || die "the dry run's sealed stand-ins must not go under $ASSETS"
+  rm -rf "$RUN" "$SEALED_ASSETS/e2/no_robots" "$SEALED_ASSETS/data/kite" "$SEALED_ASSETS/data/komt_bench"
   mkdir -p "$RUN"
+  # What an earlier dry run left under the real assets (its stand-ins, by their exact content) goes first.
+  "$PY" "${STAGE2[@]}" standins --assets "$ASSETS" --remove
   BACKEND="$STAGE0/backend.json"
   local cell=(--context 2048 --n-predict 40 --threads 2)     # the stand-in's byte-level tokens: long Korean prompts
   prompts --office-eval 14 --office-rollout 200 --held-out 16
@@ -351,9 +362,11 @@ dry() {
   sealed "${cell[@]}"
   read_all
   make_bundle
-  "$PY" - "$RUN" <<'PYEOF'
+  "$PY" - "$RUN" "$ASSETS" <<'PYEOF'
 import json, sys
 from pathlib import Path
+
+from chat_vpa.e2_qat_stage2 import find_standins
 
 run = Path(sys.argv[1])
 result = json.loads((run / "stage2.json").read_text())
@@ -366,6 +379,7 @@ problems += [f"count {k}: {v['not_run']}" for k, v in result["counts"].items() i
 problems += [] if result["format"].get("holds") is not None else ["F was not read"]
 bundle = json.loads((run / "bundle" / "manifest.json").read_text())
 problems += [f"bundle: {name} missing" for name in bundle["missing"]]
+problems += [f"a stand-in under the real assets: {p}" for p in find_standins(Path(sys.argv[2]))]
 print(f"dry run: {len(result['cells']) - len(failed)} of {len(result['cells'])} cells done; B0 {result['b0']['holds']}; "
       f"F {result['format']['holds']} (read, not gating); B3 {(result.get('b3') or {}).get('holds')}; "
       f"bundle {len(bundle['files'])} files; Arm B: {result['verdict']['arm_b']}")

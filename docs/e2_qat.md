@@ -1,20 +1,23 @@
 # E2 Track 2: a one-pass parallel drafter with QAT on an open quantised runtime: pre-registration
 
-**Status, 6 December 2026: Stage 1 ran on the server and is read (Section 5.10): go for Stage 2; the one-pass
-patch is closed (T4 not met). Stage 2 is registered (Section 6), built and dry-run in the sandbox; it has not run on
-the server.** The author confirmed the decisions T1 to T9 (Section 2) at 10:34 KST on 5 December 2026. Stage 0 trained
-nothing: it measured what llama.cpp at `b13002` does with Google's quantised Gemma 4 E2B and its two assistants on the
-L4 and on the server's CPU, and read four gates and the size of Q3 by the rules of Section 4.3: K0-1, K0-2 (on the L4)
-and K0-4 hold, K0-3 does not (no drafted configuration is token-identical to the plain run, so every speed-up of the
-track is labelled not lossless), and Q3 is big (4.8). Stage 1 trained Google's float assistant against the mirror of
-Google's Q4_0 file at T5's precision as a sequential arm and as a one-pass arm: the sequential arm raises the float
-assistant's accepted drafts per step by 1.242x and recovers 0.766 of Q3's gap (Korean 0.917), but does not match
-Google's QAT assistant (0.944), and the one-pass arm's predicted speed-up stays below the sequential arm's measured one
-on both devices (5.10). The author confirmed U1 to U5 as written and closed the one-pass patch on 6 December 2026.
-Stage 2 (Section 6) builds a custom target that Google's drafters were not trained for (Google's QAT checkpoint after
-a LoRA SFT on Korean office tasks, at the stock file's Q4_0 types) and a drafter trained for it by Stage 1's recipe
-(Arm B), and measures Stage 1's drafter once on the sealed sets (Arm A). Sections 2 to 5 are frozen; Section 6 is
-frozen once Stage 2 starts on the server. A later change is a deviation, recorded in Section 8 with its date.
+**Status, 6 December 2026, evening: Stage 1 ran on the server and is read (Section 5.10): go for Stage 2; the one-pass
+patch is closed (T4 not met). Stage 2 (Section 6) ran on the server once (6.11): Arm B stopped at B0 on one tensor
+that llama-quantize keeps in BF16 (fixed by a cast in place), and Arm A ran on the dry run's stand-ins of KITE and
+KoMT-Bench (void; the dry run no longer touches the real assets). Both fixes are tested and dry-run; the resume
+finishes Arm B and runs Arm A again on the real sets.** The author confirmed the decisions T1 to T9 (Section 2) at
+10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
+quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and read four gates and the size of Q3
+by the rules of Section 4.3: K0-1, K0-2 (on the L4) and K0-4 hold, K0-3 does not (no drafted configuration is
+token-identical to the plain run, so every speed-up of the track is labelled not lossless), and Q3 is big (4.8). Stage
+1 trained Google's float assistant against the mirror of Google's Q4_0 file at T5's precision as a sequential arm and
+as a one-pass arm: the sequential arm raises the float assistant's accepted drafts per step by 1.242x and recovers
+0.766 of Q3's gap (Korean 0.917), but does not match Google's QAT assistant (0.944), and the one-pass arm's predicted
+speed-up stays below the sequential arm's measured one on both devices (5.10). The author confirmed U1 to U5 as
+written and closed the one-pass patch on 6 December 2026. Stage 2 (Section 6) builds a custom target that Google's
+drafters were not trained for (Google's QAT checkpoint after a LoRA SFT on Korean office tasks, at the stock file's
+Q4_0 types) and a drafter trained for it by Stage 1's recipe (Arm B), and measures Stage 1's drafter once on the
+sealed sets (Arm A). Sections 2 to 5 are frozen; Section 6 is frozen once Stage 2 starts on the server. A later change
+is a deviation, recorded in Section 8 with its date.
 
 Context: E1 is closed (`docs/e1.md`, 12.7) and E2 Track 1 is closed (project note
 `claude/e2-track1-closed-2026-12-05.md`). The kick-off survey of 5 December 2026 is in
@@ -572,7 +575,9 @@ them).
 - **Quantise** (`quantize`): the pinned converter writes the merged checkpoint at its own precision (bfloat16:
   lossless), then `llama-quantize` writes Q4_0 with every tensor that the stock file does not hold in Q4_0 given the
   stock file's type (`--tensor-type-file` of anchored names, and `--token-embedding-type`); the intermediate file is
-  deleted. B0 (6.6) checks the result; if B0 does not hold, Arm B ends there.
+  deleted. Amended 6 December 2026 (6.11, D26): a tensor that `llama-quantize` never converts (`per_layer_model_proj`)
+  and leaves in BF16 where the stock file holds F16, or the other way round, is then cast in place, rounding to
+  nearest even. B0 (6.6) checks the result; if B0 does not hold, Arm B ends there.
 - **Not quantisation-aware** (D18): the SFT trains float weights; the format gate and every cell read the Q4_0 file
   itself, so what quantising the merged weights costs is inside what they measure.
 
@@ -620,14 +625,17 @@ Stage 2's `seq2`) on the custom file's mirror along `b/plain-1`'s responses (`en
 
 - **Sources**, each looked up on the Hub, downloaded at that commit unless a finished download is there (E2's No
   Robots: its `.complete` marker), and its LFS files hashed against the Hub's (`sealed/sources.json`): No Robots' test
-  split (`HuggingFaceH4/no_robots`, `data/test*.parquet`, 500 rows, *reported*), KITE (`junkim100/KITE`:
-  `culturally_aware_all`, 100 rows, and `translated_and_filtered`, 427 rows, *reported* by its card; the `instruction`
-  field) and KoMT-Bench (`LGAI-EXAONE/KoMT-Bench`, 80 rows, *reported*; the first of its `turns`).
+  split (`HuggingFaceH4/no_robots`, `data/test-*.parquet`, 500 rows, *reported*; amended 6 December 2026, 6.11: the
+  registered `data/test*.parquet` also matched `test_sft`, the Hub's identical copy of the split), KITE
+  (`junkim100/KITE`: `culturally_aware_all`, 100 rows, and `translated_and_filtered`, 427 rows, *reported* by its
+  card; the `instruction` field) and KoMT-Bench (`LGAI-EXAONE/KoMT-Bench`, 80 rows, *reported*; the first of its
+  `turns`).
 - **The prompt file** (`prompts/sealed.jsonl`, D24) is written once, by the part that runs Arm A's cells, after every
-  part of Arm B: a row is left out if its prompt is blank, is (whitespace normalised) a prompt of Stage 1's mix, of
-  Arm B's rollouts or of Arm B's measurement (Stage 0's development prompts among them), is a KITE row whose IFEval key
-  is a development prompt's (`translated_and_filtered` translates IFEval), or is longer than 3,000 tokens; what each
-  rule left out is counted. Then 128 No Robots rows and 128 KITE rows by seeded samples (`random.Random
+  part of Arm B (amended 6 December 2026: once more, after the first run's void file of stand-ins, 6.11): a row is
+  left out if its prompt is blank, is (whitespace normalised) a prompt of Stage 1's mix, of Arm B's rollouts or of Arm
+  B's measurement (Stage 0's development prompts among them), is a KITE row whose IFEval key is a development
+  prompt's (`translated_and_filtered` translates IFEval), or is longer than 3,000 tokens; what each rule left out is
+  counted. Then 128 No Robots rows and 128 KITE rows by seeded samples (`random.Random
   ("e2-qat-sealed:<source>")`) and every qualifying KoMT-Bench row (336 prompts if none of its 80 is left out: 128
   English, 208 Korean), in a seeded shuffle; the first 64 are also the drift subset.
 - **Cells**: plan `a` (6.4), each drafter at G = 2, its best G on the L4 in Stage 1 (Google's QAT assistant, the float
@@ -733,7 +741,71 @@ the bundle (3.2 to 3.6 minutes in the sandbox). It checks the code, not Gemma 4:
 file at its type, 1.0000 of 11,200 Q4_0 blocks those of the merged checkpoint), `seq2`'s step 0 was Stage 1's export
 bit for bit and its export the trained forward pass, every cell finished, every count ran, and the bundle linked its
 six files; the benchmark ran against the bundle with llama.cpp's CPU build (*measured* on the stand-ins; no number is
-about Gemma 4). `tests/test_e2_qat_stage2.py` runs a shorter dry run where llama.cpp is set up.
+about Gemma 4). `tests/test_e2_qat_stage2.py` runs a shorter dry run where llama.cpp is set up. Since 6.11 the dry
+run's sealed stand-ins go under `runs/e2-qat-dry/assets/`, never the real assets, and the dry run first removes what
+an earlier one left there (on the server, the first dry run's 7 stand-in files) and checks that none remains (3.6
+minutes in the sandbox).
+
+### 6.11 The first run on the server (6 December 2026) and two fixes
+
+The author ran the dry run and then Stage 2 on `ad90cc4` (his paste of `stage2.md`). **Arm B stopped at B0.** The SFT
+finished (222 of 222 steps in 0.88 h; held-out NLL per token, office tasks 0.632 -> 0.002 and replayed rollouts
+0.275 -> 0.150; *measured*), the merge and the custom file were written, 58,220,544 of 58,220,544 Q4_0 blocks were Q4_0
+of the merged checkpoint (1.0000), and all 541 tensors of the stock file were there at their shapes; one differed in
+type: `per_layer_model_proj.weight` [1536, 8960], BF16 in the custom file and F16 in the stock file. The cause is
+llama.cpp's: b13002's `tensor_allows_quantization` never quantises or converts a tensor named `per_layer_model_proj`
+("these are not too big so keep them as it is"), so the tensor keeps the converter's type, BF16 for a bfloat16
+checkpoint converted at its own precision, and no option of `llama-quantize` (`--tensor-type`, `--allow-requantize`)
+reaches it. Google's file holds it in F16: its own conversion held it so.
+
+**Fix 1 (D26).** After `llama-quantize`, a tensor that is BF16 where the stock file holds F16 (or the other way round)
+is cast in place, rounding to nearest even as ggml, numpy and torch do (`e2_qat_target.retype_halves`). Both types
+take two bytes an element, so no other byte of the file moves: every other tensor is what `llama-quantize` wrote from
+the exact bfloat16 conversion, and B0's block comparison is untouched. The original bytes are kept beside the file
+until the cast is finished (an interrupted cast is undone at the next call), a cast that would leave a value not
+finite is refused, and the cast tensor is compared with the stock file's bytes (`retyped` in the quantisation's
+record). B0 is unchanged as a rule. Tested: the casts against torch's own; the server's case end to end, a bfloat16
+checkpoint whose stock file was quantised from its F16 conversion, quantised like it from its own BF16 conversion
+(`per_layer_model_proj` comes out of `llama-quantize` in BF16, is cast, equals the stock file's bytes, and B0 holds with
+1.0000 of the blocks); an overflow refused and an interrupted cast undone. On the server the custom file already
+written is kept: the quantize part casts it in place and reads B0 again.
+
+**Arm A ran, on the dry run's stand-ins.** Its prompt file held 128 of 524 "qualifying" No Robots rows, 21 of 24 KITE
+rows (3 left out as development keys) and 10 of 10 KoMT-Bench rows. The 24 and the 10 are the dry run's stand-ins:
+`e2_qat_stage2.sh dry` wrote its sealed stand-ins (`tiny_sealed`) under the real `runs/assets/`, not under the dry
+run's own directory as the dry runs of Stages 0 and 1 do. KITE's 24 rows (12 a configuration, the translated ones
+keyed from 1000, and 1000, 1001 and 1005 are IFEval keys of Stage 0's development prompts) and KoMT-Bench's 10 came
+with finished-download markers, so the real sets were never downloaded. No Robots' 24 rows went over E2's real test
+file (`data/test-00000-of-00001.parquet`, the stand-in's own name) and its marker, and the reader's pattern
+`data/test*.parquet` also read `data/test_sft-00000-of-00001.parquet`, the Hub's second copy of the same split (the
+same LFS object, *reported* by the Hub's listing; 500 rows, *reported* by its card): 524 (*computed*: 24 + 500). The
+real KITE and KoMT-Bench have never been opened. Had the stand-ins not been there, that pattern would have read No
+Robots' every prompt twice (`test` and `test_sft`): a second bug, fixed with the first. **Arm A's first reading is
+void:** its Korean numbers (KITE 1.535x, KoMT-Bench 1.546x) are of stand-in prompts, and its No Robots sample held
+about 6 stand-ins (*computed*: 128 x 24 / 524 expected). Its outputs are kept aside (`runs/e2-qat/stage2/void-arm-a/`)
+and not read.
+
+**Fix 2 (D27).** The dry run's sealed stand-ins go to `DRY/assets` (`SEALED_ASSETS`), and the dry run refuses to put
+them under the real assets. `tiny_sealed` refuses a directory that holds anything but its own stand-ins. `standins`
+lists the stand-ins under an assets directory and `--remove` deletes them, recognised by their exact content (a real
+file never is one). The `sources` part removes them before it downloads and refuses a set whose files are still
+stand-ins; `sealed` refuses stand-in sources in a run that is not a dry run; and `read` calls Arm A void if its
+sources were stand-ins. The dry run removes what an earlier one left under the real assets and checks that none
+remains. No Robots is read from `data/test-*.parquet` only (not its copy `test_sft`), and a sealed row that repeats an
+earlier row's id or prompt is left out and counted (`repeated`). Tested.
+
+**Arm A runs again** (D28), after Arm B, by 6.5's rules (only No Robots' pattern fixed), on the real sets downloaded
+at the Hub's commits and hashed: the author's instruction of 6 December 2026 was not to force a re-run of Arm A
+"unless it's a real bug worth fixing", and to finish Arm B first, and this is such a bug (the Korean half of the
+sealed reading never measured a sealed prompt). KITE and KoMT-Bench are opened for the first time; No Robots for the
+second time, which 6.5's "written once" did not foresee: about 122 of its real prompts were measured in the void run,
+nothing was selected or tuned on them, and the new seeded sample is drawn from its 500 real rows. Recorded as a
+deviation (Section 8).
+
+**The resume** (after `git pull`): B0's record, the reading and the bundle removed, the void Arm A moved aside, then
+the script: check, quantize (the cast, then B0), fmt, rollouts, train, export, bcells, count, sealed (the stand-ins
+removed, the real sets downloaded, a new prompt file, the cells), read and bundle; the SFT, the merge and the custom
+file are kept. About 7 hours of the L4 (*predicted*: 6.9's figures less the SFT, the merge and the conversion).
 
 ## 7. What is built (5 December 2026; Stage 1 the same evening, Stage 2 on 6 December)
 
@@ -750,8 +822,8 @@ about Gemma 4). `tests/test_e2_qat_stage2.py` runs a shorter dry run where llama
 | `chat_vpa/e2_qat_stage1.py` | `data` (the sources at the Hub's commits), `export` (F16 and T5 files, their mirror, the export check), `cells`, `count`, `read` (U1 to U5), `show`, the dry run's sources |
 | `scripts/ncp/e2_qat_stage1.sh` | Stage 1 in tmux (`run`, `show`, `dry`) |
 | `chat_vpa/e2_qat_office.py` | Stage 2's office tasks (6.2): seven kinds rendered from seeded records with gold responses in house formats, the held-out phrasing, Korean particles, the exact scores (`score`, `score_many`) |
-| `chat_vpa/e2_qat_target.py` | the custom target (6.2): the SFT data (office tasks and replayed rollouts), LoRA (`LoRALinear`, `add_lora`), the chunked soft-capped loss, micro-batches with the batch's gradient, the trainer with a timing run, a horizon and a guard, `merge_checkpoint`, `quantize_like` (the stock file's types, B0's checks) |
-| `chat_vpa/e2_qat_stage2.py` | Stage 2 (6.4 to 6.7): `base`, `prompts`, the plans `f`, `b`, `a` and `cells`, `fmt` (F), `export`, `count` (the custom mirror), `sources` and `sealed` (Arm A's prompt file), `read` (B0, F, B1 to B4, SA1 to SA4), `bundle`, `show`, the dry run's sealed stand-ins |
+| `chat_vpa/e2_qat_target.py` | the custom target (6.2): the SFT data (office tasks and replayed rollouts), LoRA (`LoRALinear`, `add_lora`), the chunked soft-capped loss, micro-batches with the batch's gradient, the trainer with a timing run, a horizon and a guard, `merge_checkpoint`, `quantize_like` (the stock file's types, B0's checks), `retype_halves` (a tensor `llama-quantize` leaves in BF16 where the stock file holds F16 cast in place; 6.11) |
+| `chat_vpa/e2_qat_stage2.py` | Stage 2 (6.4 to 6.7): `base`, `prompts`, the plans `f`, `b`, `a` and `cells`, `fmt` (F), `export`, `count` (the custom mirror), `sources` and `sealed` (Arm A's prompt file), `read` (B0, F, B1 to B4, SA1 to SA4; Arm A void on stand-in sources), `bundle`, `show`, the dry run's sealed stand-ins and `standins` (found and removed by their exact content; 6.11) |
 | `chat_vpa/e2_qat_bench.py` | P1's benchmark (6.7): one file, the standard library only; `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity |
 | `scripts/ncp/e2_qat_stage2.sh` | Stage 2 in tmux (session `e2-qat2`: `run`, `show`, `dry`); a gate or a failure of Arm B ends Arm B and lets Arm A, the reading and the bundle run |
 | `chat_vpa/e2_qat_train.py`, `e2_qat_rollouts.py`, `e2_qat_stage1.py` (Stage 2's additions) | `--init`, `--init-mirror` and `--target-gguf` (a drafter continued against another target's mirror, its step 0 checked against its own export); the rollouts' `--target`; `export_arm` (any arm's directory) |
@@ -861,3 +933,20 @@ about Gemma 4). `tests/test_e2_qat_stage2.py` runs a shorter dry run where llama
     the prompt file written by the part that runs the cells, after Arm B; Arm A runs whatever Arm B's gates say.
   - D25. The bundle links the files instead of copying them (no second 3.4 GB copy on the server) and the benchmark is one
     standard-library file with the cells' settings, plain decoding first and last, 2,000 bootstrap draws.
+- **6 December 2026, evening, the author** (with the paste of Stage 2's first `stage2.md`): Arm B stopped at B0 on
+  `per_layer_model_proj.weight` (BF16 against the stock file's F16; every Q4_0 block 1.0000 and every name and shape
+  the stock file's); Arm A read as a success. He asked for the B0 fix with a regression test, a check of why KITE had
+  24 rows and KoMT-Bench 10, no forced re-run of Arm A "unless it's a real bug worth fixing" with Arm B finished first,
+  and the commands to resume with the SFT, the merge and Arm A's cells kept.
+- **6 December 2026, decided while fixing the first run (6.11; agreement 7):**
+  - D26. The cast in place of a 2-byte float tensor that `llama-quantize` leaves at the converter's type, rather than
+    an F16 or F32 conversion of the whole checkpoint: it changes that tensor only, keeps every Q4_0 block computed from
+    the exact bfloat16 values (B0's comparison), and gives the stock file's bytes where the stock file was made from
+    the same values. B0 is unchanged.
+  - D27. The dry run's sealed stand-ins live under its own assets, are recognised by their exact content, and are
+    removed wherever an earlier dry run left them; a stand-in source can no longer reach Arm A's prompt file or its
+    reading in a real run. No Robots is read from its `test` file only (6.5's pattern also matched `test_sft`, the
+    same split again), and a sealed row that repeats an earlier one is left out.
+  - D28. **Deviation from 6.5:** Arm A's prompt file is written a second time, from the real sets, after the void
+    first run (KITE and KoMT-Bench opened for the first time, No Robots for the second), by the author's instruction
+    quoted above; the void run's outputs are kept aside and not read. The cells and rules of Arm A are unchanged.

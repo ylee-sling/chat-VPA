@@ -297,6 +297,195 @@ def test_type_overrides_copy_the_stock_files_types() -> None:
     assert [d["name"] for d in diff["differ"]] == ["per_layer_model_proj.weight"]
 
 
+def _gguf_file(path: Path, tensors: dict, types: dict) -> None:
+    """A GGUF file of named 2-D tensors: float32 values, written as F32, F16 or BF16 (its bits by torch's rounding)."""
+    gguf = pytest.importorskip("gguf")
+    writer = gguf.GGUFWriter(str(path), "llama")
+    for name, values in tensors.items():
+        if types[name] == "F32":
+            writer.add_tensor(name, values.numpy().astype("float32"))
+        elif types[name] == "F16":
+            writer.add_tensor(name, values.to(torch.float16).numpy())
+        else:
+            bits = values.to(torch.bfloat16).view(torch.int16).numpy().view("uint16")
+            writer.add_tensor(name, bits, raw_shape=list(values.shape), raw_dtype=gguf.GGMLQuantizationType.BF16)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def test_retype_halves_casts_bf16_to_the_stock_files_f16_in_place(tmp_path: Path) -> None:
+    """The server's B0 failure of 6 December 2026: llama-quantize never converts per_layer_model_proj, so a BF16
+    intermediate leaves it BF16 where Google's file holds F16. The cast is in place, rounds as torch (and ggml) round,
+    touches nothing else, and gives the stock file's bytes."""
+    gguf = pytest.importorskip("gguf")
+    from chat_vpa.e2_qat_gguf import inventory
+
+    torch.manual_seed(0)
+    values = {"blk.0.attn_q.weight": torch.randn(4, 32), "per_layer_model_proj.weight": torch.randn(6, 16) * 0.05,
+              "blk.0.ffn_up.weight": torch.randn(2, 16)}
+    values["per_layer_model_proj.weight"][0, :4] = torch.tensor([3e-7, -2.5e-6, 1e-8, 0.0])   # f16 subnormals
+    made_types = {"blk.0.attn_q.weight": "F32", "per_layer_model_proj.weight": "BF16", "blk.0.ffn_up.weight": "F16"}
+    stock_types = {**made_types, "per_layer_model_proj.weight": "F16"}
+    _gguf_file(tmp_path / "made.gguf", values, made_types)
+    bf16 = {k: v.to(torch.bfloat16).float() for k, v in values.items()}       # the stock file holds f16 of bf16
+    _gguf_file(tmp_path / "stock.gguf", {**values, "per_layer_model_proj.weight": bf16["per_layer_model_proj.weight"]},
+               stock_types)
+    before = (tmp_path / "made.gguf").read_bytes()
+    reference = inventory(tmp_path / "stock.gguf")
+    assert not e2_qat_target.compare_types(reference, inventory(tmp_path / "made.gguf"))["same"]
+    records = e2_qat_target.retype_halves(tmp_path / "made.gguf", reference, tmp_path / "stock.gguf")
+    after = (tmp_path / "made.gguf").read_bytes()
+    assert len(after) == len(before) and not (tmp_path / "made-retype-backup").exists()
+    assert [(r["name"], r["from"], r["to"], r["identical_to_stock"]) for r in records] == [
+        ("per_layer_model_proj.weight", "BF16", "F16", True)]
+    assert e2_qat_target.compare_types(reference, inventory(tmp_path / "made.gguf"))["same"]
+    read = {t.name: t for t in gguf.GGUFReader(str(tmp_path / "made.gguf")).tensors}
+    expected = values["per_layer_model_proj.weight"].to(torch.bfloat16).to(torch.float16)
+    assert read["per_layer_model_proj.weight"].tensor_type.name == "F16"
+    assert torch.equal(torch.from_numpy(read["per_layer_model_proj.weight"].data.copy()).reshape(6, 16), expected)
+    changed = sum(a != b for a, b in zip(before, after, strict=True))
+    assert 0 < changed <= 6 * 16 * 2 + 4                                     # the tensor's bytes and its type field
+    for name in ("blk.0.attn_q.weight", "blk.0.ffn_up.weight"):
+        original = {t.name: t for t in gguf.GGUFReader(str(tmp_path / "stock.gguf")).tensors}[name]
+        assert read[name].tensor_type == original.tensor_type
+        assert bytes(read[name].data.tobytes()) == bytes(original.data.tobytes())
+    assert e2_qat_target.retype_halves(tmp_path / "made.gguf", reference) == []          # nothing left to cast
+
+
+def test_retype_halves_refuses_overflow_and_undoes_an_interrupted_cast(tmp_path: Path) -> None:
+    pytest.importorskip("gguf")
+    from chat_vpa.e2_qat_gguf import inventory
+
+    big = {"per_layer_model_proj.weight": torch.full((2, 16), 1e6)}          # finite in bfloat16, not in float16
+    _gguf_file(tmp_path / "big.gguf", big, {"per_layer_model_proj.weight": "BF16"})
+    _gguf_file(tmp_path / "ref.gguf", {"per_layer_model_proj.weight": torch.zeros(2, 16)},
+               {"per_layer_model_proj.weight": "F16"})
+    original = (tmp_path / "big.gguf").read_bytes()
+    with pytest.raises(SystemExit, match="not finite"):
+        e2_qat_target.retype_halves(tmp_path / "big.gguf", inventory(tmp_path / "ref.gguf"))
+    assert (tmp_path / "big.gguf").read_bytes() == original and not (tmp_path / "big-retype-backup").exists()
+    # an interrupted cast: the file cast, its backup still there -> the next call restores it first, then casts again
+    small = {"per_layer_model_proj.weight": torch.randn(2, 16)}
+    _gguf_file(tmp_path / "small.gguf", small, {"per_layer_model_proj.weight": "BF16"})
+    original = (tmp_path / "small.gguf").read_bytes()
+    e2_qat_target.retype_halves(tmp_path / "small.gguf", inventory(tmp_path / "ref.gguf"))
+    cast = (tmp_path / "small.gguf").read_bytes()
+    (tmp_path / "small.gguf").write_bytes(original)
+    e2_qat_target.retype_halves(tmp_path / "small.gguf", inventory(tmp_path / "ref.gguf"))   # the cast again
+    backup = tmp_path / "small-retype-backup"
+    backup.mkdir()
+    import numpy as np
+
+    np.save(backup / "0.npy", np.frombuffer(original[-64:], dtype=np.uint16))    # the data is the file's last bytes
+    (backup / "tensors.json").write_text(json.dumps([{"name": "per_layer_model_proj.weight", "type": 30,
+                                                      "file": "0.npy"}]))
+    e2_qat_target.retype_halves(tmp_path / "small.gguf", inventory(tmp_path / "ref.gguf"))
+    assert (tmp_path / "small.gguf").read_bytes() == cast and not backup.exists()
+
+
+def test_half_casts_match_torch() -> None:
+    import numpy as np
+
+    torch.manual_seed(0)
+    x = torch.cat([torch.randn(4096) * s for s in (1e-7, 1e-5, 1e-2, 1.0, 300.0)])
+    bits = x.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+    assert torch.equal(torch.from_numpy(e2_qat_target.bf16_to_f16(bits)), x.to(torch.bfloat16).to(torch.float16))
+    f16 = x.to(torch.float16)
+    back = e2_qat_target.f16_to_bf16(f16.numpy())
+    assert np.array_equal(back, f16.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16))
+
+
+@pytest.mark.skipif(llama_dir() is None, reason="llama.cpp is not set up (bash scripts/ncp/e2_qat_stage0.sh setup)")
+def test_quantize_like_types_a_bf16_checkpoint_as_googles_file(tmp_path: Path) -> None:
+    """The server's case end to end: a bfloat16 checkpoint whose stock file was quantised from an F16 conversion
+    (per_layer_model_proj F16, which llama-quantize copies), quantised like it from its own BF16 conversion. B0 holds:
+    every tensor at the stock file's type and shape, every Q4_0 block that of the checkpoint, and the cast
+    per_layer_model_proj byte for byte the stock file's."""
+    from chat_vpa.e2_qat_gguf import inventory
+    from chat_vpa.e2_qat_stage0 import _convert, _quantize, build_tiny
+
+    llama = llama_dir()
+    tiny = build_tiny(tmp_path / "tiny")
+    base = tmp_path / "bf16"
+    model = transformers.Gemma4ForConditionalGeneration.from_pretrained(tiny["target"], dtype=torch.bfloat16)
+    model.save_pretrained(base)
+    transformers.AutoTokenizer.from_pretrained(tiny["target"]).save_pretrained(base)
+    converter = llama / "src" / "convert_hf_to_gguf.py"
+    cpu = Path(json.loads((llama / "backend.json").read_text())["cpu"]["dir"])
+    log = tmp_path / "stock.log"
+    _convert(converter, base, "f16", tmp_path / "stock-F16.gguf", log)
+    _quantize(cpu, tmp_path / "stock-F16.gguf", tmp_path / "stock-Q4_0.gguf", "Q4_0", log, threads=2)
+    stock = {t["name"]: t["type"] for t in inventory(tmp_path / "stock-Q4_0.gguf")["tensors"]}
+    assert stock["per_layer_model_proj.weight"] == "F16"
+    info = e2_qat_target.quantize_like(base, tmp_path / "stock-Q4_0.gguf", llama, tmp_path / "custom-Q4_0.gguf",
+                                       threads=2)
+    assert info["outtype"] == "bf16"
+    assert [(r["name"], r["from"], r["to"]) for r in info["retyped"]] == [("per_layer_model_proj.weight", "BF16",
+                                                                           "F16")]
+    assert info["retyped"][0]["identical_to_stock"] is True
+    assert info["types"]["same"] and not info["types"]["differ"]
+    assert info["blocks"]["equal_share"] == 1.0
+    again = e2_qat_target.quantize_like(base, tmp_path / "stock-Q4_0.gguf", llama, tmp_path / "custom-Q4_0.gguf",
+                                        threads=2)                        # the file kept: nothing left to cast
+    assert again["retyped"] == [] and again["types"]["same"] and again["blocks"]["equal_share"] == 1.0
+
+
+def test_no_robots_is_read_once(tmp_path: Path) -> None:
+    """No Robots' test split is on the Hub twice (``test`` and ``test_sft``, the same file): only ``test`` is read, and
+    a row that repeats an earlier row's id or prompt is left out and counted."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target = tmp_path / "e2" / "no_robots" / "data"
+    target.mkdir(parents=True)
+    table = pa.table({"prompt": ["first", "second", "first"], "prompt_id": ["a", "b", "c"],
+                      "category": ["Chat"] * 3})
+    for name in ("test-00000-of-00001.parquet", "test_sft-00000-of-00001.parquet", "train-00000-of-00001.parquet"):
+        pq.write_table(table, target / name)
+    files = e2_qat_stage2._files(tmp_path / "e2" / "no_robots", e2_qat_stage2.SEALED_REPOS["no_robots"][3])
+    assert [Path(f).name for f in files] == ["test-00000-of-00001.parquet"]
+    candidates = e2_qat_stage2._candidates({"no_robots": files})
+    rows, info = sealed_rows(candidates, lambda text: [1] * len(text), set(), set(), counts={"no_robots": None},
+                             drift=0)
+    assert [r["id"] for r in sorted(rows, key=lambda r: r["id"])] == ["no_robots/a", "no_robots/b"]
+    assert info["no_robots"]["left_out"]["repeated"] == 1
+
+
+def test_standins_never_go_beside_a_real_download(tmp_path: Path) -> None:
+    """The first dry run of Stage 2 wrote its sealed stand-ins into the real assets (beside E2's No Robots, in place of
+    KITE and KoMT-Bench). The writer now refuses a directory with anything else in it, and the stand-ins are found
+    and removed by their exact content, never a real file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    real = tmp_path / "real"
+    nr = real / "e2" / "no_robots" / "data"
+    nr.mkdir(parents=True)
+    pq.write_table(pa.table({"prompt": ["a real prompt"], "prompt_id": ["abc123"], "category": ["Brainstorm"]}),
+                   nr / "test-00000-of-00001-real.parquet")
+    (real / "e2" / "no_robots" / ".complete").write_text("downloaded\n")
+    with pytest.raises(SystemExit, match="not the dry run's stand-ins"):
+        e2_qat_stage2.tiny_sealed(real)
+    assert not (real / "data" / "kite").exists()                          # refused before anything was written
+    files = e2_qat_stage2.tiny_sealed(tmp_path / "dry")
+    assert {k: len(v) for k, v in files.items()} == {"no_robots": 1, "kite": 2, "komt": 1}
+    assert len(e2_qat_stage2.find_standins(tmp_path / "dry")) == 7
+    assert e2_qat_stage2.tiny_sealed(tmp_path / "dry") == files           # its own stand-ins may be written again
+    # the server's state: stand-ins written over the marker and beside the real file
+    for name, tables in e2_qat_stage2.standin_tables().items():
+        target = real / e2_qat_stage2.SEALED_REPOS[name][1]
+        for rel, table in tables.items():
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(table, target / rel)
+        (target / ".complete").write_text(e2_qat_stage2.STANDIN_MARK)
+    removed = e2_qat_stage2.remove_standins(real)
+    assert len(removed) == 7 and e2_qat_stage2.find_standins(real) == []
+    assert (nr / "test-00000-of-00001-real.parquet").exists()             # the real download stays
+    assert not (real / "e2" / "no_robots" / ".complete").exists()         # its marker was the stand-in's
+
+
 # ---------------------------------------------------------------------------------------------
 # The plans, the format gate and the sealed prompts
 # ---------------------------------------------------------------------------------------------
@@ -388,9 +577,9 @@ def test_sealed_rows_leave_out_and_sample_by_seed() -> None:
     again, _ = sealed_rows(candidates, lambda text: list(range(len(text))), seen, {"2"},
                            counts={"no_robots": 3, "kite": None, "komt": None}, max_tokens=50, drift=2)
     assert rows == again
-    assert info["no_robots"] == {"rows": 8, "left_out": {"blank": 1, "seen": 1, "development_key": 0, "too_long": 0},
-                                 "qualifying": 6, "taken": 3}
-    assert info["kite"]["left_out"] == {"blank": 0, "seen": 0, "development_key": 1, "too_long": 1}
+    assert info["no_robots"] == {"rows": 8, "left_out": {"blank": 1, "seen": 1, "repeated": 0, "development_key": 0,
+                                                       "too_long": 0}, "qualifying": 6, "taken": 3}
+    assert info["kite"]["left_out"] == {"blank": 0, "seen": 0, "repeated": 0, "development_key": 1, "too_long": 1}
     assert len(rows) == 3 + 3 + 3 and "kite/t/2" not in {r["id"] for r in rows}
     assert [r["index"] for r in rows] == list(range(9))
     assert [("sealed-drift" in r["sets"]) for r in rows] == [True, True] + [False] * 7
@@ -477,6 +666,19 @@ def test_readings_of_a_run_set_by_hand(tmp_path: Path) -> None:
     for line in ("**Arm B (the custom target):** go", "- B0 (the custom file)", "- F1 (the house format)",
                  "- B2 (it beats Google's QAT assistant there)", "- SA4 (described", "| seq2 | 2 |", "## Cells"):
         assert line in text
+
+
+def test_arm_a_on_the_dry_runs_standins_is_void(tmp_path: Path) -> None:
+    run, stage1 = tmp_path / "stage2", tmp_path / "stage1"
+    _fake_stage2(run, stage1)
+    (run / "sealed").mkdir()
+    (run / "sealed" / "sources.json").write_text(json.dumps({"dry_run": False, "files": {}, "repos": {
+        "no_robots": {"repo": "HuggingFaceH4/no_robots", "sha": "x", "how": "present (tiny stand-in (dry run))"},
+        "kite": {"repo": "junkim100/KITE", "sha": "y", "how": "present (tiny stand-in (dry run))"}}}))
+    result = read_stage2(run, tmp_path / "no-stage0", stage1)
+    assert result["verdict"]["arm_a"].startswith("void") and result["verdict"]["arm_b"].startswith("go")
+    text = render(result, run)
+    assert "- SA1 to SA4: void" in text and "- SA1 (Stage 1's drafter" not in text
 
 
 def test_arm_b_verdicts(tmp_path: Path) -> None:

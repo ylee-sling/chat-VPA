@@ -111,8 +111,12 @@ exact) as a sequential arm raises its accepted drafts per step by 1.242x [1.186,
 Q3's gap (Korean 0.917; U2), but does not match Google's QAT assistant (0.944) and decodes 1.365x plain on the L4
 against Google's 1.403x (both at G = 2, *measured*); its export matches the mirror (1.006). **Go for Stage 2; T4 is not
 met** (the one-pass arm's prediction over the sequential arm's measurement 0.938 on the L4, 0.967 on the CPU), and the
-author **closed the one-pass patch (T4, T9)**. Stage 2 is registered (Section 6, 6 December 2026), built and dry-run
-in the sandbox, and has not run on the server: **Arm B**, a custom target (Google's QAT float checkpoint after a LoRA
+author **closed the one-pass patch (T4, T9)**. Stage 2 is registered (Section 6, 6 December 2026) and ran on the
+server once (6.11): Arm B stopped at B0 on `per_layer_model_proj`, which `llama-quantize` never converts and so kept
+in BF16 where Google's file holds F16 (now cast in place: `retype_halves`, D26; every Q4_0 block and every shape
+matched), and Arm A ran on the dry run's stand-ins of KITE and KoMT-Bench, which the first dry run had written into
+the real `runs/assets` (void; fixed, D27; Arm A runs again on the real sets after Arm B, D28, a deviation). The design:
+**Arm B**, a custom target (Google's QAT float checkpoint after a LoRA
 SFT on generated Korean office tasks in house formats and replayed rollouts, 1 h, merged, Q4_0 at the stock file's
 types; B0), its format gate F, its rollouts (1.5 h, stop below 3,000), Stage 1's sequential arm continued on them
 (`seq2`, 2.5 h, step 0 Stage 1's export bit for bit) and exported, the L4's cells against plain decoding, Google's
@@ -196,10 +200,10 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_qat_stage1.py` | | Stage 1 (5.4, 5.5): `data` (the five sources at the Hub's commits, hashed), `export` (an arm to F16 and T5 files, its mirror, the export check), `cells` (23: plain, Google's two assistants and the sequential arm on the L4, plain, Google's QAT assistant and the arm on the CPU), `count` (four drafters on the mirror; the one-pass arm through its realiser), `read` (U1 to U5, the verdict), `show`, `tiny-sources`; `export_arm` (any arm's directory: Stage 2's `seq2`) |
 | `scripts/ncp/e2_qat_stage1.sh` | | Stage 1 in tmux (session e2-qat1): check, data, prompts, rollouts, seq, onepass (each a timing run, then the run), export, gpu, cpu, count, read; `show`; `dry` (the CPU only: the whole pipeline on Stage 0's stand-ins and five tiny sources) |
 | `chat_vpa/e2_qat_office.py` | | Stage 2's office tasks (`docs/e2_qat.md`, 6.2): seven kinds (minutes, email and incident JSON, expense reports, rule questions, masking of personal data, checklists) rendered from seeded records with gold responses in house formats, a held-out phrasing, Korean particles, exact scores (`score`, `score_many`); its Korean as escapes |
-| `chat_vpa/e2_qat_target.py` | | Stage 2's custom target (6.2): `data` (office tasks and Stage 1's replayed rollouts), `train` (LoRA on the text model's projections, the soft-capped loss in chunks, micro-batches with the batch's gradient, a timing run, a horizon and a guard; `adapter.pt`), `merge` (into a copy of the base's safetensors), `quantize` (the converter at the checkpoint's precision, `llama-quantize` Q4_0 at the stock file's types, B0's checks) |
-| `chat_vpa/e2_qat_stage2.py` | | Stage 2 (6.4 to 6.7): `base`, `prompts` (Arm B's 128 and the rollouts'), `cells` (plans `f`, `b`, `a`), `fmt` (F1, F2; exit status 3), `export`, `count` (the custom mirror), `sources` and `sealed` (the sealed sets, written once by Arm A's part), `read` (B0, F, B1 to B4, SA1 to SA4), `bundle` (P1), `show`, the sealed stand-ins |
+| `chat_vpa/e2_qat_target.py` | | Stage 2's custom target (6.2): `data` (office tasks and Stage 1's replayed rollouts), `train` (LoRA on the text model's projections, the soft-capped loss in chunks, micro-batches with the batch's gradient, a timing run, a horizon and a guard; `adapter.pt`), `merge` (into a copy of the base's safetensors, tensor by tensor), `quantize` (the converter at the checkpoint's precision, `llama-quantize` Q4_0 at the stock file's types, `retype_halves` for what `llama-quantize` never converts, B0's checks) |
+| `chat_vpa/e2_qat_stage2.py` | | Stage 2 (6.4 to 6.7): `base`, `prompts` (Arm B's 128 and the rollouts'), `cells` (plans `f`, `b`, `a`), `fmt` (F1, F2; exit status 3), `export`, `count` (the custom mirror), `sources` and `sealed` (the sealed sets, written once by Arm A's part), `read` (B0, F, B1 to B4, SA1 to SA4; Arm A void on stand-in sources), `bundle` (P1), `show`, the sealed stand-ins and `standins` (found and removed by their exact content) |
 | `chat_vpa/e2_qat_bench.py` | | P1's benchmark (6.7): one file, the standard library only, copied into the bundle: `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity; macOS (Metal), Linux and Windows (CUDA, Vulkan) |
-| `scripts/ncp/e2_qat_stage2.sh` | | Stage 2 in tmux (session e2-qat2): check, prompts, sft, merge, quantize, fmt, rollouts, train, export, bcells, count, sealed, read, bundle; a gate (exit status 3) or a failure of an Arm B part ends Arm B and lets Arm A, the reading and the bundle run; `show`; `dry` (the CPU only, on Stage 1's dry run) |
+| `scripts/ncp/e2_qat_stage2.sh` | | Stage 2 in tmux (session e2-qat2): check, prompts, sft, merge, quantize, fmt, rollouts, train, export, bcells, count, sealed, read, bundle; a gate (exit status 3) or a failure of an Arm B part ends Arm B and lets Arm A, the reading and the bundle run; `show`; `dry` (the CPU only, on Stage 1's dry run, its sealed stand-ins under `DRY/assets`: `SEALED_ASSETS`) |
 | `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run) and reading (5.10), Stage 2's registration (6: the custom target, its drafter, the cells and counts, the sealed sets, B0, F, B1 to B4, SA1 to SA4, the bundle, the dry run), the decision record (8) |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
@@ -554,4 +558,14 @@ C9).
   of Stage 1's own export bit for bit; the target is the custom file's mirror (`--target-gguf`).
 - **The sealed sets are opened once** (D24): `sealed.jsonl` is written by the part that runs Arm A's cells, after Arm
   B, and never rewritten; a sealed prompt that is a training or development prompt (normalised), or a KITE row whose
-  IFEval key is a development prompt's, is left out and counted.
+  IFEval key is a development prompt's, is left out and counted. The one exception (D28, 6 December 2026): the first
+  file, written from the dry run's stand-ins, is void and kept aside, and Arm A runs once more on the real sets.
+- **`llama-quantize` never converts `per_layer_model_proj`** (b13002's `tensor_allows_quantization`): it keeps the
+  converter's type whatever `--tensor-type` says. Where that type is BF16 and the stock file's F16 (or the reverse),
+  `retype_halves` casts it in place, rounding to nearest even, with the original bytes kept until the cast is done
+  (D26); no other byte moves, so B0's Q4_0 comparison is untouched.
+- **A dry run never writes under the real `runs/assets`** (D27): Stage 2's sealed stand-ins go to `DRY/assets`;
+  `tiny_sealed` refuses a directory with anything else in it; stand-ins are recognised by their exact content,
+  removed by the `sources` part and by the dry run, refused by `sealed` in a real run, and make `read` call Arm A
+  void. The first dry run of Stage 2 put them under the real assets (beside E2's No Robots and in place of KITE and
+  KoMT-Bench), and the first Arm A read them.

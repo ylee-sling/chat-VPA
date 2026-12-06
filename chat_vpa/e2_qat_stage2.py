@@ -14,6 +14,7 @@ machines (P1).
     python -m chat_vpa.e2_qat_stage2 export  --run RUN --llama LLAMA             # the arm seq2 (Stage 1's export)
     python -m chat_vpa.e2_qat_stage2 count   --run RUN --stage0 RUN0 --stage1 RUN1
     python -m chat_vpa.e2_qat_stage2 sources --assets ASSETS --out RUN/sealed/sources.json
+    python -m chat_vpa.e2_qat_stage2 standins --assets ASSETS [--remove]      # the dry run's stand-ins there
     python -m chat_vpa.e2_qat_stage2 sealed  --run RUN --stage0 RUN0 --stage1 RUN1 --sources RUN/sealed/sources.json
     python -m chat_vpa.e2_qat_stage2 read    --run RUN --stage0 RUN0 --stage1 RUN1   # stage2.json, stage2.md
     python -m chat_vpa.e2_qat_stage2 bundle  --run RUN --stage0 RUN0 --stage1 RUN1   # RUN/bundle (P1)
@@ -43,12 +44,14 @@ least half) are worse than the stock file's by more than 0.10. If F fails, Arm B
 the custom file's mirror (float32, the CPU backend's activation rules) along ``b/plain-1``'s responses, and ``seq2``
 along its own G = 4 cell (B3: the export's parity).
 
-**Sealed sets** (``sources``, ``sealed``; Section 6.5): No Robots' test split (E2's download), KITE
+**Sealed sets** (``sources``, ``sealed``; Section 6.5): No Robots' test split (E2's download; ``test`` only, not
+its identical copy ``test_sft``), KITE
 (``culturally_aware_all`` and ``translated_and_filtered``) and KoMT-Bench's first turns, each looked up on the Hub,
 downloaded at its commit unless a finished download is there, and hashed. The prompt file: 128 of No Robots and 128
 of KITE drawn by seeded samples, all 80 of KoMT-Bench, after leaving out a blank prompt, one longer than 3,000
-tokens, one that is (normalised) a training or development prompt of Stage 1 or 2, and a KITE row whose IFEval key
-is a development prompt's; the order a seeded shuffle, the first 64 also the drift subset. It is written only by
+tokens, one that is (normalised) a training or development prompt of Stage 1 or 2, one that repeats an earlier row's id
+or prompt, and a KITE row whose IFEval key is a development prompt's; the order a seeded shuffle, the first 64 also the
+drift subset. It is written only by
 the part that runs Arm A's cells.
 
 **Readings** (``read``; Section 6.6): B0, F1, F2, B1 to B4 for Arm B, SA1 to SA4 for Arm A, and the verdicts.
@@ -87,8 +90,9 @@ from chat_vpa.e2_qat_stage0 import (
     speedup,
 )
 
-__all__ = ["A_DRAFTERS", "B_DRAFTERS", "PLANS", "SEALED_G", "hangul_share", "loops", "plan_a", "plan_b", "plan_f",
-           "read_format", "read_stage2", "render", "sealed_rows"]
+__all__ = ["A_DRAFTERS", "B_DRAFTERS", "PLANS", "SEALED_G", "find_standins", "hangul_share", "loops", "plan_a",
+           "plan_b", "plan_f", "read_format", "read_stage2", "remove_standins", "render", "sealed_rows",
+           "standin_tables", "tiny_sealed"]
 
 N_PREDICT = 512
 GATE_G = 4                      # B2's and B3's acceptance and parity are read at G = 4 (Stage 1's GATE_G)
@@ -107,10 +111,11 @@ B_DRAFTERS = ("qat", "float", "seq2")
 A_DRAFTERS = ("qat", "float", "seq")
 CUSTOM = "custom-Q4_0.gguf"
 
-# name -> (the Hub's dataset, its directory under the assets, what is downloaded, the files read)
+# name -> (the Hub's dataset, its directory under the assets, what is downloaded, the files read). No Robots' test
+# split is on the Hub twice, as ``test`` and as ``test_sft`` (the same file): only ``test`` is read (6.11).
 SEALED_REPOS: dict[str, tuple[str, str, list[str], list[str]]] = {
-    "no_robots": ("HuggingFaceH4/no_robots", "e2/no_robots", ["data/test*.parquet", "README.md"],
-                  ["data/test*.parquet"]),
+    "no_robots": ("HuggingFaceH4/no_robots", "e2/no_robots", ["data/test-*.parquet", "README.md"],
+                  ["data/test-*.parquet"]),
     "kite": ("junkim100/KITE", "data/kite",
              ["culturally_aware_all/*.parquet", "translated_and_filtered/*.parquet", "README.md"],
              ["culturally_aware_all/*.parquet", "translated_and_filtered/*.parquet"]),
@@ -516,7 +521,9 @@ def _files(target: Path, patterns: Sequence[str]) -> list[str]:
 
 def sources(args: argparse.Namespace) -> dict[str, Any]:
     """The three sealed sets, each at the Hub's commit unless a finished download is there (E2's No Robots: its
-    ``.complete`` marker), hashed: ``sources.json``. Nothing is read beyond the hashes."""
+    ``.complete`` marker), hashed: ``sources.json``. Nothing is read beyond the hashes. The dry run's stand-ins found
+    under the assets (by their exact content) are deleted first and named in ``sources.json``, and a set whose files
+    are still stand-ins is refused."""
     from chat_vpa.e2_qat_stage0 import _download, _hub_info, _marker, _verify
 
     assets = Path(args.assets)
@@ -525,6 +532,9 @@ def sources(args: argparse.Namespace) -> dict[str, Any]:
         out["files"] = tiny_sealed(assets)
         _write_json(Path(args.out), out)
         return out
+    out["standins_removed"] = remove_standins(assets)
+    for path in out["standins_removed"]:
+        print(f"  removed the dry run's stand-in {path}", file=sys.stderr)
     for name, (repo, sub, patterns, wanted) in SEALED_REPOS.items():
         target = assets / sub
         hub = _hub_info(repo, "dataset")
@@ -541,6 +551,9 @@ def sources(args: argparse.Namespace) -> dict[str, Any]:
         out["repos"][name] = {"repo": hub.get("repo", repo), "found": hub["found"], "sha": hub.get("sha"), "how": how,
                               "dir": str(target), "verified": verified}
         out["files"][name] = files
+        left = [f for f in files if _is_standin(Path(f), standin_tables()[name])]
+        if left:
+            raise SystemExit(f"{name}: the dry run's stand-ins are still read: {left}")
         differs = [n for n, v in (verified or {}).items() if not v["same"]]
         print(f"  {name}: {repo}: {how}; {len(files)} file(s)"
               + (f"; DIFFERS from the Hub's current commit: {', '.join(differs)}" if differs else ""),
@@ -597,8 +610,10 @@ def sealed_rows(candidates: Mapping[str, Sequence[Mapping[str, Any]]], tokenize:
     rows: list[dict[str, Any]] = []
     info: dict[str, Any] = {}
     for name, listed in candidates.items():
-        left = {"blank": 0, "seen": 0, "development_key": 0, "too_long": 0}
+        left = {"blank": 0, "seen": 0, "repeated": 0, "development_key": 0, "too_long": 0}
         kept = []
+        taken_ids: set[str] = set()
+        taken_texts: set[str] = set()
         for c in listed:
             text = c["prompt"]
             if not isinstance(text, str) or not text.strip():
@@ -607,6 +622,11 @@ def sealed_rows(candidates: Mapping[str, Sequence[Mapping[str, Any]]], tokenize:
             if normalise(text) in seen:
                 left["seen"] += 1
                 continue
+            if c["id"] in taken_ids or normalise(text) in taken_texts:
+                left["repeated"] += 1
+                continue
+            taken_ids.add(c["id"])
+            taken_texts.add(normalise(text))
             if c.get("key") is not None and c["key"] in dev_keys:
                 left["development_key"] += 1
                 continue
@@ -650,7 +670,14 @@ def sealed(args: argparse.Namespace) -> dict[str, Any]:
                  run / "prompts" / "b.jsonl"):
         if path.exists():
             seen.update(normalise(r["prompt"]) for r in read_rows(path))
-    files = json.loads(Path(args.sources).read_text())["files"]
+    listed = json.loads(Path(args.sources).read_text())
+    files = listed["files"]
+    if not _models(stage0).get("dry_run"):
+        tables = standin_tables()
+        standins = [f for name, paths in files.items() for f in paths if _is_standin(Path(f), tables[name])]
+        if listed.get("dry_run") or standins:
+            raise SystemExit(f"{args.sources} names the dry run's stand-ins ({standins[:3]}): run the sources part "
+                             "again (it removes them and downloads the real sets)")
     rows, info = sealed_rows(_candidates(files), lambda text: chat_ids(tokenizer, text), seen, dev_keys)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", encoding="utf-8") as handle:
@@ -942,9 +969,18 @@ def read_stage2(run_dir: Path, stage0_dir: Path, stage1_dir: Path) -> dict[str, 
     result["arm_a"] = _arm_a(run, stage1)
     sealed_meta = run / "prompts" / "sealed.meta.json"
     result["sealed"] = json.loads(sealed_meta.read_text()) if sealed_meta.exists() else None
+    sources_path = run / "sealed" / "sources.json"
+    if sources_path.exists():
+        listed = json.loads(sources_path.read_text())
+        result["sources"] = {"dry_run": listed.get("dry_run"), "standins_removed": listed.get("standins_removed", []),
+                             "repos": {k: {"repo": v.get("repo"), "sha": v.get("sha"), "how": v.get("how")}
+                                       for k, v in listed.get("repos", {}).items()},
+                             "files": {k: len(v) for k, v in listed.get("files", {}).items()}}
     result["training"] = _training(run)
     stage0_read = stage0 / "stage0.json"
     result["stage0"] = json.loads(stage0_read.read_text())["gates"] if stage0_read.exists() else None
+    models = stage0 / "models.json"
+    result["dry_run"] = bool(models.exists() and json.loads(models.read_text()).get("dry_run"))
     result["verdict"] = _verdict(result)
     return result
 
@@ -988,6 +1024,11 @@ def _verdict(result: Mapping[str, Any]) -> dict[str, Any]:
                      ("matches Google's QAT assistant's acceptance (SA2)" if x["matches"] else
                       "does not match Google's QAT assistant (SA2)"))
     a = ("Stage 1's drafter on the sealed sets: " + ", ".join(parts)) if parts else "not read"
+    standins = [name for name, v in ((result.get("sources") or {}).get("repos") or {}).items()
+                if "stand-in" in str(v.get("how"))]
+    if standins and not result.get("dry_run"):
+        a = (f"void: the sealed sources {', '.join(standins)} were the dry run's stand-ins (docs/e2_qat.md, 6.11); "
+             "SA1 to SA4 are not read")
     k03 = (result.get("stage0") or {}).get("K0-3")
     label = "token-identical" if k03 else "not lossless (Stage 0's K0-3: no device configuration is token-identical)"
     return {"arm_b": b, "arm_a": a, "speed_label": label}
@@ -1080,7 +1121,9 @@ def render(result: Mapping[str, Any], run_dir: Path) -> str:
         lines.append("- B4 (described, *counted* on the custom mirror): Stage 2's arm over Stage 1's, accepted drafts "
                      "per step along the custom file's plain responses: " + ", ".join(
                          f"G = {g} {_interval(b4.get(str(g)))}" for g in LENGTHS) + ".")
-    arm_a = result["arm_a"]
+    arm_a = result["arm_a"] if not v["arm_a"].startswith("void") else {"plain": None, "drafters": {}}
+    if v["arm_a"].startswith("void"):
+        lines.append(f"- SA1 to SA4: {v['arm_a']}.")
     if arm_a.get("sa1"):
         lines.append(f"- SA1 (Stage 1's drafter pays on the sealed sets): at G = {SEALED_G} "
                      f"{_interval(arm_a['sa1']['speedup'])} over plain decoding (*measured*): "
@@ -1104,7 +1147,8 @@ def render(result: Mapping[str, Any], run_dir: Path) -> str:
             for label in A_DRAFTERS if label in dev and label in arm_a["drafters"]) + ".")
     for title, d, what in (("Arm B: the custom target on the office tasks and the development prompts (L4)", arm_b,
                             "the custom file"),
-                           ("Arm A: the stock target on the sealed sets (L4)", arm_a, "the stock file")):
+                           ("Arm A: the stock target on the sealed sets (L4)"
+                            + (" -- void" if v["arm_a"].startswith("void") else ""), arm_a, "the stock file")):
         lines += ["", f"## {title}", ""]
         if d["plain"]:
             lines.append(f"Plain decoding of {what}: {_f(d['plain']['rate'], 1)} tok/s, "
@@ -1150,6 +1194,12 @@ def render(result: Mapping[str, Any], run_dir: Path) -> str:
                      f"{s['splits']['heldout']['rollouts']} held-out, {_f(s['hours'], 2)} h (*measured*), mean "
                      f"response {_f(s['splits']['train']['mean_response_tokens'], 0)} tokens, by domain "
                      f"{s['splits']['train']['by_domain']}.")
+    if result.get("sources") and result["sources"]["repos"]:
+        s = result["sources"]
+        lines.append("- sealed sources: " + "; ".join(f"{k}: `{v['repo']}` at `{str(v['sha'])[:12]}` ({v['how']})"
+                                                      for k, v in s["repos"].items())
+                     + (f"; the dry run's stand-ins removed first: {len(s['standins_removed'])} files"
+                        if s["standins_removed"] else "") + ".")
     if result.get("sealed"):
         lines.append("- sealed prompts: " + "; ".join(
             f"{k}: {v['taken']} taken of {v['qualifying']} qualifying ({v['rows']} rows; left out {v['left_out']})"
@@ -1315,40 +1365,89 @@ TINY_KO = "{} \uc5d0 \ub300\ud574 \uc124\uba85\ud574 \uc8fc\uc138\uc694."       
 TINY_KO_TOPICS = ["\ubcf4\uc548", "\ud68c\uc758", "\uc608\uc0b0", "\uacc4\uc57d", "\uad50\uc721", "\ubc31\uc5c5"]
 
 
-def tiny_sealed(assets: Path, rows: int = 24) -> dict[str, list[str]]:
-    """The three sealed sets in their files' formats, ``rows`` each (KoMT-Bench: 10), with finished-download
-    markers, for the dry run (no download). Two of KITE's translated rows carry a key of Stage 0's tiny prompts'
-    form, which no development prompt has."""
+STANDIN_MARK = "tiny stand-in (dry run)\n"
+
+
+def standin_tables(rows: int = 24) -> dict[str, dict[str, Any]]:
+    """The dry run's stand-ins of the three sealed sets: for each source, its files (by path under the source's
+    directory) and their tables, ``rows`` rows each (KoMT-Bench: 10), in the real files' formats."""
     import pyarrow as pa
+
+    en = [TINY_EN[i % len(TINY_EN)].format(TINY_TOPICS[i % len(TINY_TOPICS)]) + f" ({i})" for i in range(rows)]
+    ko = [TINY_KO.format(TINY_KO_TOPICS[i % len(TINY_KO_TOPICS)]) + f" ({i})" for i in range(rows)]
+    half = rows // 2
+    return {
+        "no_robots": {"data/test-00000-of-00001.parquet": pa.table(
+            {"prompt": en, "prompt_id": [f"nr{i}" for i in range(rows)], "category": ["Generation"] * rows})},
+        "kite": {"culturally_aware_all/test-00000-of-00001.parquet": pa.table(
+                     {"instruction": ko[:half], "instruction_id_list": [["x"]] * half}),
+                 "translated_and_filtered/test-00000-of-00001.parquet": pa.table(
+                     {"instruction": ko[half:], "instruction_id_list": [["x"]] * (rows - half),
+                      "key": [1000 + i for i in range(rows - half)]})},
+        "komt": {"data/train-00000-of-00001.parquet": pa.table(
+            {"question_id": list(range(10)), "category": ["writing"] * 10,
+             "turns": [[ko[i], ko[i + 1]] for i in range(10)]})}}
+
+
+def _is_standin(path: Path, tables: Mapping[str, Any]) -> bool:
+    """A finished-download marker that the dry run wrote, or a parquet file whose table is one of ``tables``."""
+    import pyarrow.parquet as pq
+
+    if path.name == ".complete":
+        return path.read_text(errors="replace") == STANDIN_MARK
+    if path.suffix != ".parquet":
+        return False
+    try:
+        table = pq.read_table(path)
+    except Exception:                                            # noqa: BLE001 - an unreadable file is not a stand-in
+        return False
+    return any(table.equals(other) for other in tables.values())
+
+
+def find_standins(assets: Path, rows: int = 24) -> list[Path]:
+    """The dry run's stand-ins found under ``assets`` (by their exact content: a real file is never one)."""
+    found = []
+    for name, tables in standin_tables(rows).items():
+        target = Path(assets) / SEALED_REPOS[name][1]
+        for path in sorted({target / rel for rel in tables} | {target / ".complete"}):
+            if path.is_file() and _is_standin(path, tables):
+                found.append(path)
+    return found
+
+
+def remove_standins(assets: Path) -> list[str]:
+    """Deletes the dry run's stand-ins under ``assets`` (``find_standins``) and returns their paths. The first dry run
+    of Stage 2 wrote them into the real assets directory (``docs/e2_qat.md``, 6.11)."""
+    found = find_standins(assets)
+    for path in found:
+        path.unlink()
+    return [str(path) for path in found]
+
+
+def tiny_sealed(assets: Path, rows: int = 24) -> dict[str, list[str]]:
+    """The three sealed sets as ``standin_tables``, with finished-download markers, for the dry run (no download).
+    Refused where a source's directory holds anything but these stand-ins: the dry run writes them only into a
+    directory of its own (``e2_qat_stage2.sh dry``: ``DRY/assets``), never beside a real download. KITE's translated
+    stand-ins carry keys from 1000, which IFEval's own keys share: the dry run's development prompts have none."""
     import pyarrow.parquet as pq
 
     assets = Path(assets)
-    en = [TINY_EN[i % len(TINY_EN)].format(TINY_TOPICS[i % len(TINY_TOPICS)]) + f" ({i})" for i in range(rows)]
-    ko = [TINY_KO.format(TINY_KO_TOPICS[i % len(TINY_KO_TOPICS)]) + f" ({i})" for i in range(rows)]
     files: dict[str, list[str]] = {}
-    nr = assets / SEALED_REPOS["no_robots"][1]
-    (nr / "data").mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"prompt": en, "prompt_id": [f"nr{i}" for i in range(rows)],
-                             "category": ["Generation"] * rows}), nr / "data" / "test-00000-of-00001.parquet")
-    files["no_robots"] = [str(nr / "data" / "test-00000-of-00001.parquet")]
-    kite = assets / SEALED_REPOS["kite"][1]
-    files["kite"] = []
-    for config, keyed in (("culturally_aware_all", False), ("translated_and_filtered", True)):
-        (kite / config).mkdir(parents=True, exist_ok=True)
-        half = ko[: rows // 2] if not keyed else ko[rows // 2:]
-        table = {"instruction": half, "instruction_id_list": [["x"]] * len(half)}
-        if keyed:
-            table["key"] = [1000 + i for i in range(len(half))]
-        pq.write_table(pa.table(table), kite / config / "test-00000-of-00001.parquet")
-        files["kite"].append(str(kite / config / "test-00000-of-00001.parquet"))
-    komt = assets / SEALED_REPOS["komt"][1]
-    (komt / "data").mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"question_id": list(range(10)), "category": ["writing"] * 10,
-                             "turns": [[ko[i], ko[i + 1]] for i in range(10)]}),
-                   komt / "data" / "train-00000-of-00001.parquet")
-    files["komt"] = [str(komt / "data" / "train-00000-of-00001.parquet")]
-    for name in SEALED_REPOS:
-        (assets / SEALED_REPOS[name][1] / ".complete").write_text("tiny stand-in (dry run)\n")
+    for name, tables in standin_tables(rows).items():
+        target = assets / SEALED_REPOS[name][1]
+        if target.exists():
+            foreign = [path for path in sorted(target.rglob("*"))
+                       if path.is_file() and not _is_standin(path, tables)]
+            if foreign:
+                raise SystemExit(f"{target} holds files that are not the dry run's stand-ins ({foreign[0]}"
+                                 f"{' and more' if len(foreign) > 1 else ''}): the stand-ins are written only into a "
+                                 "directory of the dry run's own")
+        files[name] = []
+        for rel, table in tables.items():
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(table, target / rel)
+            files[name].append(str(target / rel))
+        (target / ".complete").write_text(STANDIN_MARK)
     return files
 
 
@@ -1395,6 +1494,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--assets", type=Path, required=True)
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--tiny", action="store_true", help="the dry run's stand-ins (no download)")
+    s = sub.add_parser("standins", help="the dry run's sealed stand-ins under an assets directory (--remove: delete "
+                                        "them)")
+    s.add_argument("--assets", type=Path, required=True)
+    s.add_argument("--remove", action="store_true")
     s = sub.add_parser("sealed", help="Arm A's prompt file (opens the sealed sets)")
     s.add_argument("--run", type=Path, required=True)
     s.add_argument("--stage0", type=Path, required=True)
@@ -1424,12 +1527,16 @@ def main(argv: list[str] | None = None) -> int:
         count(args)
     elif args.cmd == "sources":
         sources(args)
+    elif args.cmd == "standins":
+        found = remove_standins(args.assets) if args.remove else [str(p) for p in find_standins(args.assets)]
+        for path in found:
+            print(("removed " if args.remove else "") + path)
+        print(f"{len(found)} of the dry run's stand-ins {'removed' if args.remove else 'found'} under {args.assets}",
+              file=sys.stderr)
     elif args.cmd == "sealed":
         sealed(args)
     elif args.cmd == "read":
         result = read_stage2(args.run, args.stage0, args.stage1)
-        models = Path(args.stage0) / "models.json"
-        result["dry_run"] = bool(models.exists() and json.loads(models.read_text()).get("dry_run"))
         _write_json(Path(args.run) / "stage2.json", result)
         text = render(result, args.run)
         (Path(args.run) / "stage2.md").write_text(text + "\n", encoding="utf-8")

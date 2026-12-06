@@ -37,9 +37,11 @@ checkpoint's own dtype in a copy of the base's files; every other tensor and fil
 (``quantize``): the pinned converter writes the merged checkpoint at its own precision (bfloat16 for Google's
 checkpoint: lossless), then ``llama-quantize`` writes Q4_0 with every tensor that the stock file does not hold as
 Q4_0 given the stock file's type (``--tensor-type-file``, and the token table's and output's own options); the
-intermediate file is deleted. **Checks (B0, Section 6.6):** every tensor of the stock file is in the custom file with
-the same type and shape, and the custom file's Q4_0 blocks are Q4_0 of the merged checkpoint
-(``e2_qat_gguf.compare_checkpoint``).
+intermediate file is deleted. ``llama-quantize`` never converts some tensors (``per_layer_model_proj``), which keep the
+converter's type: where that is BF16 and the stock file holds F16 (or the other way round), the tensor is cast in
+place, rounding to nearest even as ggml casts (``retype_halves``; ``docs/e2_qat.md``, 6.11). **Checks (B0, Section
+6.6):** every tensor of the stock file is in the custom file with the same type and shape, and the custom file's Q4_0
+blocks are Q4_0 of the merged checkpoint (``e2_qat_gguf.compare_checkpoint``).
 """
 
 from __future__ import annotations
@@ -59,9 +61,9 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
-__all__ = ["LORA_TARGETS", "LoRALinear", "SFTConfig", "add_lora", "batch_loss", "capped_cross_entropy", "deltas",
-           "lora_state", "load_lora_state", "merge_checkpoint", "micro_batches", "quantize_like", "type_overrides",
-           "write_safetensors"]
+__all__ = ["LORA_TARGETS", "LoRALinear", "SFTConfig", "add_lora", "batch_loss", "bf16_to_f16", "capped_cross_entropy",
+           "deltas", "f16_to_bf16", "lora_state", "load_lora_state", "merge_checkpoint", "micro_batches", "quantize_like",
+           "retype_halves", "type_overrides", "write_safetensors"]
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 TIMED_AFTER = 5
@@ -666,6 +668,122 @@ def compare_types(reference: Mapping[str, Any], made: Mapping[str, Any]) -> dict
             "same": not missing and not differ and all(len(mine[n]["shape"]) < 2 for n in extra)}
 
 
+HALF_TYPES = ("BF16", "F16")
+
+
+def bf16_to_f16(bits: Any) -> Any:
+    """bfloat16 bit patterns (``uint16``) as float16 values, through float32 (exact) and ggml's and numpy's rounding to
+    nearest even."""
+    import numpy as np
+
+    with np.errstate(over="ignore"):                         # an overflow is found and refused by the caller
+        return (np.asarray(bits, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).astype(np.float16)
+
+
+def f16_to_bf16(values: Any) -> Any:
+    """float16 values as bfloat16 bit patterns (``uint16``), by ggml's ``ggml_compute_fp32_to_bf16``: round to nearest
+    even, a NaN kept quiet."""
+    import numpy as np
+
+    f32 = np.asarray(values, dtype=np.float16).astype(np.float32)
+    bits = f32.view(np.uint32)
+    rounded = (bits + (0x7FFF + ((bits >> 16) & 1))) >> 16
+    return np.where(np.isnan(f32), (bits >> 16) | 64, rounded).astype(np.uint16)
+
+
+def _half_bits(tensor: Any) -> Any:
+    """A 2-byte float tensor's data as its ``uint16`` bit patterns (a view into the reader's memory map)."""
+    import numpy as np
+
+    return np.asarray(tensor.data).reshape(-1).view(np.uint8).view(np.uint16)
+
+
+def retype_halves(path: Path, reference: Mapping[str, Any], stock: Path | None = None) -> list[dict[str, Any]]:
+    """Every tensor of the GGUF file ``path`` that is BF16 where the ``reference`` inventory has it in F16, or the other
+    way round, cast in place to the reference's type (both take 2 bytes an element, so no offset moves): what
+    ``llama-quantize`` would have written had it converted the tensor, which it never does for some tensors
+    (``per_layer_model_proj``: b13002's ``tensor_allows_quantization``). The original bytes are kept beside the file
+    until the cast is done, so an interrupted cast is undone at the next call. A cast that would leave a value not
+    finite is undone and refused. With ``stock`` (the file the reference inventory is of), each cast tensor is
+    compared with the stock file's bytes."""
+    import numpy as np
+
+    from chat_vpa.e2_qat_gguf import _gguf
+
+    gguf = _gguf()
+    if np.little_endian is False:                            # pragma: no cover - every host this runs on
+        raise SystemExit("the in-place cast assumes a little-endian host")
+    backup = path.with_name(path.stem + "-retype-backup")
+    if backup.exists():
+        _restore_halves(path, backup)
+    wanted = {t["name"]: t["type"] for t in reference["tensors"]}
+    reader = gguf.GGUFReader(str(path), "r+")
+    plan = [t for t in reader.tensors
+            if t.tensor_type.name in HALF_TYPES and wanted.get(t.name) in HALF_TYPES
+            and wanted[t.name] != t.tensor_type.name]
+    if not plan:
+        return []
+    backup.mkdir(parents=True)
+    meta = []
+    for i, t in enumerate(plan):
+        np.save(backup / f"{i}.npy", _half_bits(t).copy())
+        meta.append({"name": t.name, "type": int(t.tensor_type), "file": f"{i}.npy"})
+    (backup / "tensors.json").write_text(json.dumps(meta))
+    records = []
+    for t in plan:
+        source = t.tensor_type.name
+        bits = _half_bits(t)
+        before = (bits.astype(np.uint32) << 16).view(np.float32) if source == "BF16" else bits.view(np.float16).astype(
+            np.float32)
+        if source == "BF16":
+            cast = bf16_to_f16(bits)
+            after_bits, after = cast.view(np.uint16), cast.astype(np.float32)
+        else:
+            after_bits = f16_to_bf16(bits.view(np.float16))
+            after = (after_bits.astype(np.uint32) << 16).view(np.float32)
+        lost = int(np.count_nonzero(np.isfinite(before) & ~np.isfinite(after)))
+        if lost:
+            del reader
+            _restore_halves(path, backup)
+            raise SystemExit(f"{t.name}: casting {source} to {wanted[t.name]} would leave {lost} values not finite")
+        bits[:] = after_bits
+        t.field.parts[4][0] = int(gguf.GGMLQuantizationType[wanted[t.name]])
+        changed = before != after
+        records.append({"name": t.name, "from": source, "to": wanted[t.name], "elements": int(before.size),
+                        "values_changed": int(np.count_nonzero(changed)),
+                        "max_abs_change": float(np.max(np.abs(before - after))) if before.size else 0.0})
+    reader.data.flush()
+    del reader
+    shutil.rmtree(backup)
+    if stock is not None:
+        theirs = {t.name: t for t in gguf.GGUFReader(str(stock), "r").tensors}
+        mine = {t.name: t for t in gguf.GGUFReader(str(path), "r").tensors}
+        for r in records:
+            other = theirs.get(r["name"])
+            r["identical_to_stock"] = bool(other is not None and other.tensor_type.name == r["to"]
+                                           and np.array_equal(_half_bits(other), _half_bits(mine[r["name"]])))
+    return records
+
+
+def _restore_halves(path: Path, backup: Path) -> None:
+    """Undoes an interrupted ``retype_halves``: each tensor's original bytes and type, from ``backup``."""
+    import numpy as np
+
+    from chat_vpa.e2_qat_gguf import _gguf
+
+    meta = json.loads((backup / "tensors.json").read_text()) if (backup / "tensors.json").exists() else []
+    if meta:
+        reader = _gguf().GGUFReader(str(path), "r+")
+        tensors = {t.name: t for t in reader.tensors}
+        for entry in meta:
+            t = tensors[entry["name"]]
+            _half_bits(t)[:] = np.load(backup / entry["file"])
+            t.field.parts[4][0] = entry["type"]
+        reader.data.flush()
+        del reader
+    shutil.rmtree(backup)
+
+
 def quantize_like(merged: Path, like: Path, llama: Path, out: Path, threads: int = 8,
                   keep_intermediate: bool = False) -> dict[str, Any]:
     """The merged checkpoint as a Q4_0 file typed as ``like``, and the checks of B0 (module docstring)."""
@@ -693,11 +811,16 @@ def quantize_like(merged: Path, like: Path, llama: Path, out: Path, threads: int
                   extra=[*extra, *(["--tensor-type-file", str(type_file)] if entries else [])], threads=threads)
     if intermediate.exists() and not keep_intermediate:
         intermediate.unlink()
+    retyped = retype_halves(out, reference, like)
+    for r in retyped:
+        print(f"{r['name']}: {r['from']} cast to {r['to']} in place ({r['values_changed']} of {r['elements']} values "
+              f"changed, at most {r['max_abs_change']:.3g}; identical to the stock file's: "
+              f"{r.get('identical_to_stock')})", flush=True)
     made = inventory(out)
     types = compare_types(reference, made)
     blocks = compare_checkpoint(out, shards)
     info = {"merged": str(merged), "like": str(like), "out": str(out), "outtype": outtype, "bytes": made["bytes"],
-            "overrides": entries, "types": types,
+            "overrides": entries, "retyped": retyped, "types": types,
             "blocks": {k: v for k, v in blocks.items() if k != "tensors"},
             "worst_tensors": sorted(blocks["tensors"], key=lambda r: r["equal_blocks"] / max(r["blocks"], 1))[:5]}
     (out.with_name(out.stem + "-quantize.json")).write_text(json.dumps(info, indent=2))
