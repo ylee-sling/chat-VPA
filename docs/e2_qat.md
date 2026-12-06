@@ -1,10 +1,13 @@
 # E2 Track 2: a one-pass parallel drafter with QAT on an open quantised runtime: pre-registration
 
-**Status, 6 December 2026, evening: Stage 1 ran on the server and is read (Section 5.10): go for Stage 2; the one-pass
-patch is closed (T4 not met). Stage 2 (Section 6) ran on the server once (6.11): Arm B stopped at B0 on one tensor
-that llama-quantize keeps in BF16 (fixed by a cast in place), and Arm A ran on the dry run's stand-ins of KITE and
-KoMT-Bench (void; the dry run no longer touches the real assets). Both fixes are tested and dry-run; the resume
-finishes Arm B and runs Arm A again on the real sets.** The author confirmed the decisions T1 to T9 (Section 2) at
+**Status, 6 December 2026, night: Stage 2 ran a second time on the server (on `95727ae`). Arm A is read and final
+(6.12): Stage 1's arm pays on the sealed sets (SA1: 1.478x at G = 2), matches Google's QAT assistant without beating it
+(SA2: 0.991 of its rate, 0.981 of its accepted drafts) and beats the float assistant (SA3: 1.175 of its accepted
+drafts); it is not run again. Arm B passed B0 and F2 and stopped at F1 (0.016 of the office tasks in the house format).
+The author amended F1 to the office tasks' content (D29, after reading the responses: a deviation); the house format
+is read beside it with diagnostics of where the SFT's format went (6.13), and the resume re-reads F and finishes Arm B.
+Before that: Stage 1 was read (5.10: go for Stage 2; the one-pass patch closed), and Stage 2's first run (6.11) stopped
+at B0 and ran Arm A on stand-ins (both fixed).** The author confirmed the decisions T1 to T9 (Section 2) at
 10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
 quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and read four gates and the size of Q3
 by the rules of Section 4.3: K0-1, K0-2 (on the L4) and K0-4 hold, K0-3 does not (no drafted configuration is
@@ -549,7 +552,8 @@ them).
   out: the measurement's tasks (`split eval`) use it for every second task of a kind. A JSON kind scores 1 if the
   response holds a JSON object (fenced or not) equal to the gold object; a text kind scores 1 if every non-empty line
   of the gold response appears among the response's lines in order (other lines allowed); the share of gold lines
-  found is reported beside it. Seeds: `sft` and `sft-heldout` (the SFT), `rollout` and `rollout-heldout` (Arm B's
+  found is reported beside it. [Since 6 December 2026 F1 reads the content rule and this house rule is read beside it:
+  6.13, D29.] Seeds: `sft` and `sft-heldout` (the SFT), `rollout` and `rollout-heldout` (Arm B's
   rollouts), `eval` (the 64 measured).
 - **The base** (D16): Google's QAT float checkpoint (`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Stage 0's download,
   bfloat16), whose Q4_0 is Google's stock file (4.8: 1.0000 of its blocks), so that the custom file and the stock file
@@ -652,7 +656,8 @@ speed-up over plain decoding.
   The merged matrices' relative change is described. If B0 does not hold, Arm B ends.
 - **F1 (the house format).** The share of the 64 office tasks that the custom file's plain responses (`f/custom`)
   answer in the house format (score 1): **holds if at least 0.5** (*measured*). The stock file's share, the trained and
-  held-out phrasings and the kinds are described.
+  held-out phrasings and the kinds are described. [Amended on 6 December 2026, after the first reading: F1 reads the
+  office tasks' content at the same threshold; this rule is read beside it. 6.13, D29.]
 - **F2 (no collapse).** Against the stock file's plain responses (`f/stock`) on Arm B's 128 prompts: the share of
   responses that loop (cut by the budget, their last 64 tokens repeating with a period of at most 32) is no more than
   the stock file's plus 0.10, and the share of IFEval-Ko responses answered in Korean (Hangul at least half of the
@@ -807,6 +812,125 @@ the script: check, quantize (the cast, then B0), fmt, rollouts, train, export, b
 removed, the real sets downloaded, a new prompt file, the cells), read and bundle; the SFT, the merge and the custom
 file are kept. About 7 hours of the L4 (*predicted*: 6.9's figures less the SFT, the merge and the conversion).
 
+### 6.12 Arm A read (final; 6 December 2026, on the server)
+
+The second run (on `95727ae`, the author's paste of its results) ran Arm A on the real sealed sets: 336 prompts, 128 of
+No Robots, 128 of KITE and 80 of KoMT-Bench, downloaded at the Hub's commits, hashed and opened once (D28). Plain
+decoding of the stock file ran at 125.7 tokens per second, and its repeat on the drift subset at 0.996 of that rate
+(*measured*, L4, CUDA build). Each drafter at G = 2 (its best G of Stage 1), speed-up over plain decoding and, in
+brackets, accepted drafts per step (*measured*; not lossless, K0-3):
+
+| Drafter | All 336 | KoMT-Bench (80) | KITE (128) | No Robots (128) |
+|---|---|---|---|---|
+| Stage 1's `seq` | 1.478x (0.893) | 1.602x (1.065) | 1.438x (0.843) | 1.432x (0.827) |
+| Google's QAT assistant | 1.492x (0.911) | 1.601x (1.062) | 1.455x (0.864) | 1.452x (0.852) |
+| Google's float assistant (T5) | 1.384x (0.760) | -- | -- | -- |
+
+- **SA1 holds:** Stage 1's arm pays on the sealed sets (1.478x; the interval's lower end above 1).
+- **SA2: it matches Google's QAT assistant and does not beat it:** 0.991 of its rate, 0.981 of its accepted drafts per
+  step (at least 0.95: matches).
+- **SA3 holds:** 1.175 of the float assistant's accepted drafts per step.
+- **SA4 (described):** on KoMT-Bench the arm equals Google's QAT assistant (1.602x against 1.601x); on KITE and No Robots
+  it is 1 to 2 hundredths behind. In development on the L4 (5.10) the arm decoded 1.365x against Google's 1.403x at G =
+  2; on the sealed sets both run faster, and the gap is smaller (0.991 of Google's rate, against 0.973 in development:
+  *computed*, 1.365 / 1.403).
+
+**Arm A's verdict (described): Stage 1's recipe, 2.6 hours on one L4 from Google's float assistant, gives a drafter that
+pays on unseen English and Korean prompts, matches Google's own QAT assistant on them, and beats the float assistant
+it started from.** This reading is final: Arm A is not run again, and its cells (`cells/a`) and prompt file
+(`prompts/sealed.*`) are kept as they are (the author's instruction of 6 December 2026).
+
+### 6.13 F's first reading, its diagnosis and the amendment of F1 (6 December 2026)
+
+**The reading.** The second run read B0 (holds: the cast of `per_layer_model_proj` changed none of its values, and 1.0000
+of the Q4_0 blocks are Q4_0 of the merged checkpoint) and F on plan `f` (*measured*, L4): **F2 holds** (the custom file's loops 0.000;
+Korean answers to IFEval-Ko 1.000 against 0.969; described: stops 0.836 against 0.766,
+mean length 274 against 299 tokens) and **F1 does not: 0.016** of the 64 office tasks in the house format (1 of 64; the
+trained phrasings 0.029, 1 of 35; the held-out phrasing 0.000, 0 of 29: *computed* from the shares). Arm B ended at F.
+The SFT's held-out NLL had fallen from 0.632 to 0.002 nats per token on the office tasks (6.11; trained phrasings, the
+bfloat16 base with the float32 adapter, *measured*).
+
+**What the author found.** He compared `f/custom`'s responses with their golds on the server: `office/eval/2` (an incident
+record) holds every key and value of the gold, the keys in another order, unfenced, followed by `<turn|>`; `eval/1` (an
+email) holds every value of the gold under the email's own field labels as keys (the sender and his department in one
+value, the deadline in Korean notation); `eval/0` (minutes) holds every date, time, room, attendee, the budget and the
+three action rows under another heading. His reading: the custom file learned the tasks, and the score is at fault. His
+decision: amend the score so that it reads content, keep the SFT, the merge and the custom file, and re-read F.
+
+**What the sandbox found (6 December 2026).** (a) Under the registered rule, `eval/2`'s pasted response scores 1
+(*computed*: the scorer run on it): a JSON object is compared as a dictionary, whatever its keys' order; the parse ends
+at the object's last brace; and the stop token is removed before the response is decoded. It is presumably the one
+success of 64 (a trained phrasing). (b) `eval/0` to `eval/2` are trained phrasings (the held-out phrasing is tasks 7 to
+13, 21 to 27, 35 to 41, 49 to 55 and 63), not the held-out one. (c) The responses depart from the house format where the
+SFT taught it, on trained phrasings: no fence, keys in the input's order (`eval/2`'s order is its memo's sentence order),
+the input's labels as keys with two fields merged (`eval/1`), the instruction's own words as the heading (`eval/0`). At
+0.002 nats per token the fine-tuned model in float would write the gold almost verbatim, fence and key order included
+(*predicted* from that NLL; not decoded); the Q4_0 custom file does not. F1's failure therefore measures what it is registered to read, that the custom file
+does not write the house format, and it is not a fault of the score. (d) Where the format went is not measured yet. The
+candidates are the bfloat16 merge (W + delta rounded to bfloat16: a change below half a unit in the last place
+vanishes) and Q4_0: the stock file is Q4_0 of the same base (4.8: 1.0000 of its blocks), so the custom file differs from
+it only where the update moves a weight across a rounding boundary of its block, and the target is not trained
+quantisation-aware (D18). A difference between the SFT's prompts (the base checkpoint's tokenizer) and the
+measurement's (the target's) is unlikely: the two repositories' `chat_template.jinja` and `tokenizer.json` are the same
+files (the same git blob ids, *reported* by the Hub's API), their `tokenizer_config.json` differ (3,729 against 3,082
+bytes, *reported*), and `chat_ids` adds no special token of its own. (e) Two fragilities of the score were found and are
+fixed for both rules: a response now ends at its first end-of-turn or end-of-text token (cut by id before decoding, and
+by text after it), where a response that ran past `<turn|>` was scored with what followed; and a JSON object is found
+wherever it starts, where a later brace in the text hid it. Neither changes the house score of `eval/0` to `eval/2`
+as pasted or described (1, 0 and 0 for `eval/2`, `eval/1` and `eval/0`, before and after: *computed*).
+
+**The amendment (D29, the author's decision of 6 December 2026, made after reading the responses: a deviation).** F1
+reads the content rule: **the share of the 64 office tasks whose content the custom file's plain responses hold (score
+1 under `e2_qat_office.content`): holds if at least 0.5** (*measured*). A response holds its gold's content if every
+fact of the gold is in it, whatever its keys, headings, layout and wording around them. The facts (`gold_facts`) are the
+values that the house template is filled with: names, places, dates, times, amounts, items, articles, masks and counts,
+not its headings, labels or fixed sentences (a decision is its values: the item and the amount, the system and the
+month, the policy and the date, the document and the department, the date of the next meeting). They are matched in one
+notation (`canon`): NFKC; no emphasis marks or whitespace (one space kept between two digits); dates as YYYY-MM-DD and a
+month and day as MM-DD, a weekday in brackets dropped; times as HH:MM; amounts in man won as won; no thousands separators
+and no colon that is not between digits; lower case; and no digit glued to a number's either end. A JSON kind's facts
+must all lie in the values of one JSON object or array of the response, whatever its keys; a table row's, a checklist
+item's and a decision's facts must lie together on one line, or one list item with its indented lines; every other fact
+may lie anywhere; and `pii_mask` also needs none of the input's names, phone numbers and e-mail addresses left in the
+response. Order is not content (a checklist sorted otherwise, or a table's rows in another order, keeps its content).
+The registered house rule is read beside it, for both files, by phrasing and by kind (described).
+
+**What the amended F1 shows and does not show (written before the re-reading).** It shows that the custom file does
+the office tasks. It does not show that the custom file writes the house format, nor that its answers differ from the
+stock file's, which is what Arm B asks about (6: a target that Google's drafters were not trained for). The stock file
+is scored by the same rule; if its share of the content is near the custom file's, the office answers do not separate
+the two files, and B1 to B4 answer Section 6's question only as far as the custom file departs from the stock file
+elsewhere (F2's described numbers, and the responses identical to the stock file's, which the reading prints). Expected
+before the re-reading, from the author's three responses and the stock model's ability at such tasks (an expectation,
+not a measurement): the custom file's content share passes 0.5 and the stock file's is not far below it, while the
+house format stays near zero for both.
+
+**Described beside F** (built for this reading; no gate): `template_check`, the office prompts' ids under the SFT's
+tokenizer against the measurement's, prompt by prompt; and `e2_qat_target.survival` (`target/survival.json`, on the
+CPU before the format cells), how much of the LoRA update reaches the custom file. For every adapted matrix it gives the
+bfloat16 merge's change and the change between the two Q4_0 files, each as its projection on the update (<change,
+delta> / <delta, delta>: 1 if the change carries the update, 0 if it carries none of it) and its cosine with the update
+(how much of the change is the update rather than rounding), with the share of weights the merge changed, the shares of
+Q4_0 blocks, scales and codes (in blocks whose scale is the same) that differ from the stock file's, overall and by
+projection; and the two files' metadata key by key (the end-of-turn token among them). A projection near 1 with a small
+cosine says the update survives on average but drowned in rounding; a projection near 0 says it was erased. If the
+custom file is found not to carry the house format, the remedy is a target trained quantisation-aware (the LoRA trained
+through Q4_0's fake quantisation of the merged weights, as Stage 1's arms are trained through T5's): a change of the
+registered protocol and of the L4's time, for the author to decide. It is not built. In the sandbox's dry run (6
+December 2026; the tiny stand-ins, nothing about Gemma 4) `survival` read 43 matrices: the update 0.0085 of the weights
+(root mean squares), the merge carrying all of it (a float32 stand-in), and the Q4_0 file 1.004 of it with a cosine of
+0.190, 0.953 of the blocks changed (*measured* on the stand-ins): the update survived on average, drowned in rounding.
+
+**The resume** (after `git pull`): the first reading's files moved aside into `first-reading/` (`cells/f`,
+`format.json`, `stage2.json`, `stage2.md`; the author asked for `cells/f`, `stage2.json` and `stage2.md` to be deleted:
+moved aside, they leave the pipeline all the same, and the first cells' tokens stay comparable with the new ones'),
+then the script. `check`; `prompts`, `sft`,
+`merge` and `quantize` are done and skipped (B0 is read again); `fmt` writes `survival.json` (minutes on the CPU), runs
+plan `f` again (about 10 minutes) and reads F by D29; then the rollouts, the arm, its export, Arm B's cells and the
+counts; `sealed` finds Arm A's prompt file written and every cell done, and runs nothing; the reading and the bundle,
+with `seq2-T5.gguf` once the export is written. About 6 hours of the L4 (*predicted*: 6.9's figures less the SFT, the
+merge, the conversion and Arm A). If F does not hold under D29, Arm B ends there again, and the reading says why.
+
 ## 7. What is built (5 December 2026; Stage 1 the same evening, Stage 2 on 6 December)
 
 | Path | What |
@@ -821,13 +945,13 @@ file are kept. About 7 hours of the L4 (*predicted*: 6.9's figures less the SFT,
 | `chat_vpa/e2_qat_train.py` | the two arms (5.3): T5's fake quantisation (`quantisation_aware`, `t5_arithmetic`), the start check, E1's trainer with a guard, the horizon from a timing run |
 | `chat_vpa/e2_qat_stage1.py` | `data` (the sources at the Hub's commits), `export` (F16 and T5 files, their mirror, the export check), `cells`, `count`, `read` (U1 to U5), `show`, the dry run's sources |
 | `scripts/ncp/e2_qat_stage1.sh` | Stage 1 in tmux (`run`, `show`, `dry`) |
-| `chat_vpa/e2_qat_office.py` | Stage 2's office tasks (6.2): seven kinds rendered from seeded records with gold responses in house formats, the held-out phrasing, Korean particles, the exact scores (`score`, `score_many`) |
-| `chat_vpa/e2_qat_target.py` | the custom target (6.2): the SFT data (office tasks and replayed rollouts), LoRA (`LoRALinear`, `add_lora`), the chunked soft-capped loss, micro-batches with the batch's gradient, the trainer with a timing run, a horizon and a guard, `merge_checkpoint`, `quantize_like` (the stock file's types, B0's checks), `retype_halves` (a tensor `llama-quantize` leaves in BF16 where the stock file holds F16 cast in place; 6.11) |
-| `chat_vpa/e2_qat_stage2.py` | Stage 2 (6.4 to 6.7): `base`, `prompts`, the plans `f`, `b`, `a` and `cells`, `fmt` (F), `export`, `count` (the custom mirror), `sources` and `sealed` (Arm A's prompt file), `read` (B0, F, B1 to B4, SA1 to SA4; Arm A void on stand-in sources), `bundle`, `show`, the dry run's sealed stand-ins and `standins` (found and removed by their exact content; 6.11) |
+| `chat_vpa/e2_qat_office.py` | Stage 2's office tasks (6.2): seven kinds rendered from seeded records with gold responses in house formats, the held-out phrasing, Korean particles; the scores under both rules (6.13): the registered house rule (`house`) and the content rule of D29 (`content`: `gold_facts`, `canon`, `raw_pii`), each response cut at its first end marker (`clean`); `score`, `score_many` (both rules, by kind and phrasing) |
+| `chat_vpa/e2_qat_target.py` | the custom target (6.2): the SFT data (office tasks and replayed rollouts), LoRA (`LoRALinear`, `add_lora`), the chunked soft-capped loss, micro-batches with the batch's gradient, the trainer with a timing run, a horizon and a guard, `merge_checkpoint`, `quantize_like` (the stock file's types, B0's checks), `retype_halves` (a tensor `llama-quantize` leaves in BF16 where the stock file holds F16 cast in place; 6.11), `survival` (how much of the LoRA update the merge and the Q4_0 file carry, the blocks and codes that differ from the stock file's, the metadata key by key; 6.13) |
+| `chat_vpa/e2_qat_stage2.py` | Stage 2 (6.4 to 6.7): `base`, `prompts`, the plans `f`, `b`, `a` and `cells`, `fmt` (F by D29, the house rule beside it, each response cut at its first end token: `end_ids`; `template_check`; the survival summary), `export`, `count` (the custom mirror), `sources` and `sealed` (Arm A's prompt file), `read` (B0, F, B1 to B4, SA1 to SA4; Arm A void on stand-in sources), `bundle`, `show`, the dry run's sealed stand-ins and `standins` (found and removed by their exact content; 6.11) |
 | `chat_vpa/e2_qat_bench.py` | P1's benchmark (6.7): one file, the standard library only; `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity |
 | `scripts/ncp/e2_qat_stage2.sh` | Stage 2 in tmux (session `e2-qat2`: `run`, `show`, `dry`); a gate or a failure of Arm B ends Arm B and lets Arm A, the reading and the bundle run |
 | `chat_vpa/e2_qat_train.py`, `e2_qat_rollouts.py`, `e2_qat_stage1.py` (Stage 2's additions) | `--init`, `--init-mirror` and `--target-gguf` (a drafter continued against another target's mirror, its step 0 checked against its own export); the rollouts' `--target`; `export_arm` (any arm's directory) |
-| `tests/test_e2_qat_*.py` | the quantisers against gguf-py and per-block loops; GGUF reading and the mirror (through the converter where it is set up); the engine's parsers on llama.cpp's own lines; the plan, the walk, the window, the readings on a run set by hand, and the dry run end to end; for Stage 1, the mix's shares in every prefix, the sources' filters and orders, the writer's bookkeeping, T5's rounding and its gradient, the tie kept and trained, the start check, the wrapped output products, the horizon, U1 to U5 and the verdicts on runs set by hand, and Stage 1's dry run end to end; for Stage 2, every gold office response scoring itself and changed ones failing, the held-out phrasing, the particles, LoRA against its formula, step 0 the base, the merged checkpoint the adapted model, the loss the model's own cross-entropy, micro-batches giving the batch's gradient, the schedule, the quantisation types, the plans, the loop and Hangul measures, F, the sealed prompts' rules, the readings and verdicts on runs set by hand, the bundle, the benchmark's numbers, and Stage 2's dry run end to end |
+| `tests/test_e2_qat_*.py` | the quantisers against gguf-py and per-block loops; GGUF reading and the mirror (through the converter where it is set up); the engine's parsers on llama.cpp's own lines; the plan, the walk, the window, the readings on a run set by hand, and the dry run end to end; for Stage 1, the mix's shares in every prefix, the sources' filters and orders, the writer's bookkeeping, T5's rounding and its gradient, the tie kept and trained, the start check, the wrapped output products, the horizon, U1 to U5 and the verdicts on runs set by hand, and Stage 1's dry run end to end; for Stage 2, every gold office response scoring itself and changed ones failing, the held-out phrasing, the particles, LoRA against its formula, step 0 the base, the merged checkpoint the adapted model, the loss the model's own cross-entropy, micro-batches giving the batch's gradient, the schedule, the quantisation types, the plans, the loop and Hangul measures, F, both scoring rules on the custom file's responses as the author pasted or described them (6.13) and on changed ones (a fact missing, two rows' owners swapped, personal data left, a JSON kind without JSON, text after the end marker), the canonical notation, every fact of seven tasks read by hand, the copied facts found in the inputs, the end tokens, the template check, the survival sums against element-by-element references, the Q4_0 blocks and codes by hand, the metadata comparison, the sealed prompts' rules, the readings and verdicts on runs set by hand, the bundle, the benchmark's numbers, and Stage 2's dry run end to end |
 
 ## 8. Decision record
 
@@ -950,3 +1074,21 @@ file are kept. About 7 hours of the L4 (*predicted*: 6.9's figures less the SFT,
   - D28. **Deviation from 6.5:** Arm A's prompt file is written a second time, from the real sets, after the void
     first run (KITE and KoMT-Bench opened for the first time, No Robots for the second), by the author's instruction
     quoted above; the void run's outputs are kept aside and not read. The cells and rules of Arm A are unchanged.
+- **6 December 2026, night, the author** (with the second run's results): Arm A is final ("do not re-run Arm A again";
+  `cells/a` and `prompts/sealed.*` kept untouched; 6.12). Arm B passed B0 and F2 and stopped at F1 (0.016). From
+  `f/custom`'s responses he judged that the custom file had learned the tasks and that the score was at fault, and
+  decided: the score amended (the end-of-turn marker removed properly, JSON read whatever its keys' order, other keys
+  for the same values accepted or structure and content read cleanly, structured Markdown read for its content), the
+  SFT, the merge and the custom file kept, and the resume with `cells/f`, `stage2.json` and `stage2.md` removed.
+  - D29. **Deviation from 6.6 (F1), the author's decision, made after reading the custom file's responses (post
+    hoc):** F1 reads the content rule of 6.13 at the registered threshold of 0.5; the registered house rule is read
+    beside it for both files, by phrasing and by kind. For both rules a response ends at its first end-of-turn or
+    end-of-text token, and a JSON object is found wherever it starts (two fragilities, 6.13 (e)). The sandbox's check
+    that the registered rule scored the pasted `eval/2` response 1, and that the three responses are trained phrasings
+    out of the house format, is recorded beside it (6.13): the amended F1 does not test the house format.
+- **6 December 2026, decided while building the amendment (agreement 7):**
+  - D30. Two diagnostics beside F, described, not gates: `template_check` and `survival` (6.13), the latter on the CPU
+    before the format cells, its failure logged without stopping F. The content rule's details (what a fact is, the
+    notation, the scopes, personal data left in `pii_mask`) are written in 6.13 and in `e2_qat_office`'s docstring
+    before the re-reading. The first reading's files are moved aside (`first-reading/`) rather than deleted, so that
+    the first reading's tokens can be compared with the second's.

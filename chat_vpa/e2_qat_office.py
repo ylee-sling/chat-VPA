@@ -17,10 +17,20 @@ arithmetic), ``pii_mask`` (a support log with fake personal data, masked by the 
 ``todo`` (a manager's message to a checklist sorted by due date). Every name, number, address and phone number is
 drawn from fixed lists and a seeded generator: none is a real person's.
 
-**Score** (``score``): a JSON kind scores 1 if the response holds a JSON object (fenced or not) equal to the gold
-object; a text kind scores 1 if every non-empty line of the gold response appears, in order, among the response's
-lines (other lines are allowed). ``line_share`` (the share of gold lines found) is reported beside it. The Korean
-text of this file is written as escapes (the repository holds no Korean characters).
+**Scores** (``score``; ``docs/e2_qat.md``, 6.2 and 6.13). A response is first cut at its first end-of-turn or
+end-of-text marker (``clean``). ``house``, the registered rule: a JSON kind scores 1 if the response holds a JSON object
+(fenced or not, anywhere in it) equal to the gold object; a text kind scores 1 if every non-empty line of the gold
+response appears, in order, among the response's lines (other lines are allowed); ``line_share`` (the share of gold
+lines found) beside it. ``content``, the author's amendment of 6 December 2026 (D29): the response scores 1 if it holds
+every fact of the gold response, whatever its keys, headings, layout and wording around them. The facts
+(``gold_facts``) are the values that the house template is filled with (names, places, dates, times, amounts, items,
+articles, masks and counts), not its headings, labels or fixed sentences, and they are matched in one notation
+(``canon``: NFKC, no emphasis marks or whitespace, dates as YYYY-MM-DD or MM-DD, times as HH:MM, amounts in man won as
+won, no thousands separators). A JSON kind's facts must all lie in the values of one JSON object or array of the
+response, whatever its keys; a table row's, a checklist item's and a decision's facts must lie together on one line
+(or one list item with its indented lines); every other fact anywhere; and ``pii_mask`` also needs none of the
+input's names, phone numbers and e-mail addresses left in the response. ``fact_share`` (the share of facts found)
+beside it. The Korean text of this file is written as escapes (the repository holds no Korean characters).
 """
 
 from __future__ import annotations
@@ -31,11 +41,13 @@ import json
 import random
 import re
 import sys
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-__all__ = ["KINDS", "examples", "generate", "has_batchim", "josa", "score", "score_many"]
+__all__ = ["END_MARKERS", "KINDS", "canon", "clean", "content", "examples", "generate", "gold_facts",
+           "has_batchim", "house", "josa", "raw_pii", "score", "score_many"]
 
 KINDS = ("meeting", "email_json", "incident_json", "expense_report", "policy_qa", "pii_mask", "todo")
 JSON_KINDS = ("email_json", "incident_json")
@@ -388,7 +400,7 @@ BUILDERS: dict[str, Callable[[random.Random], tuple[str, str, dict[str, Any]]]] 
 
 
 # ---------------------------------------------------------------------------------------------
-# Examples and scores
+# Examples
 # ---------------------------------------------------------------------------------------------
 
 def generate(kind: str, rng: random.Random, split: str = "train", index: int = 0) -> dict[str, Any]:
@@ -417,35 +429,69 @@ def examples(count: int, seed: str, split: str = "train", kinds: Sequence[str] =
     return out
 
 
-def _json_objects(text: str) -> Iterator[Any]:
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
-    for chunk in fenced:
+# ---------------------------------------------------------------------------------------------
+# Scores (module docstring; docs/e2_qat.md, 6.2 and 6.13)
+# ---------------------------------------------------------------------------------------------
+
+# Text that a decoder keeping special tokens leaves in a response: what follows the first is not the response.
+END_MARKERS = ("<turn|>", "<|turn>", "<end_of_turn>", "<start_of_turn>", "<eos>", "</s>", "<|endoftext|>")
+# The label of expense_report's total row: a heading of the house template, not a value.
+TABLE_LABELS = ("\ud569\uacc4",)
+# meeting's five kinds of decision (``_meeting``'s pool), each with the values it is filled with.
+DECISIONS = (r"(.+) \uc608\uc0b0\uc744 (\d+\ub9cc \uc6d0)\uc73c\ub85c \ud655\uc815", r"(.+) \ub3c4\uc785 \uc77c\uc815\uc744 (\d+\uc6d4)\ub85c \uc870\uc815",
+             r"(.+?)(?:\uc744|\ub97c) (\d+\uc6d4 \d+\uc77c)\ubd80\ud130 \uc2dc\ud589", r"(.+) \ucd5c\uc885\uc548 \uac80\ud1a0\ub97c (.+)\uc5d0 \uc694\uccad", r"\ub2e4\uc74c \ud68c\uc758\ub97c (.+)\uc5d0 \uac1c\ucd5c")
+_SEPARATOR = re.compile(r"\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?")
+_WEEKDAY = r"(?:\s*\(\s*[\uc6d4\ud654\uc218\ubaa9\uae08\ud1a0\uc77c]\s*\))?"
+_EMAIL = r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]+"
+_MASKS = r"[\uac00-\ud7a3]\*+|010-\*{4}-\d{4}|[A-Za-z0-9]\*{3}@[A-Za-z0-9.\-]*[A-Za-z]"
+
+Fact = tuple[tuple[str, ...], str]          # canonical values, and where they must be found together
+
+
+def clean(response: str) -> str:
+    """The response up to its first end-of-turn or end-of-text marker (``END_MARKERS``)."""
+    cut = len(response)
+    for marker in END_MARKERS:
+        at = response.find(marker)
+        if 0 <= at < cut:
+            cut = at
+    return response[:cut]
+
+
+def _json_values(text: str) -> Iterator[Any]:
+    """Every JSON object or array in ``text``: each fenced block that parses, then the value that starts at each '{'
+    or '[' (text before or after a value, braces included, does not hide it)."""
+    for block in re.findall(r"```[A-Za-z]*[ \t]*\n?(.*?)```", text, flags=re.S):
         try:
-            yield json.loads(chunk)
+            value = json.loads(block)
         except json.JSONDecodeError:
-            pass
-    start = text.find("{")
-    if start >= 0:
-        end = text.rfind("}")
-        try:
-            yield json.loads(text[start:end + 1])
-        except json.JSONDecodeError:
-            pass
+            continue
+        if isinstance(value, (dict, list)):
+            yield value
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(text):
+        if char in "{[":
+            try:
+                value = decoder.raw_decode(text, start)[0]
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, (dict, list)):
+                yield value
 
 
 def _lines(text: str) -> list[str]:
     return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
 
 
-def score(kind: str, response: str, gold: str) -> dict[str, Any]:
-    """One response against its gold (module docstring): ``ok`` (1 or 0) and ``line_share``."""
+def house(kind: str, response: str, gold: str) -> dict[str, Any]:
+    """The registered rule (module docstring): ``ok`` (1 or 0) and ``line_share``."""
+    response = clean(response)
     if kind in JSON_KINDS:
-        target = next(_json_objects(gold))
-        ok = any(obj == target for obj in _json_objects(response))
-        keys = [k for k in target]
-        found = next((obj for obj in _json_objects(response) if isinstance(obj, dict)), {})
-        share = sum(found.get(k) == target[k] for k in keys) / len(keys)
-        return {"ok": int(ok), "line_share": share}
+        target = next(v for v in _json_values(gold) if isinstance(v, dict))
+        objects = [v for v in _json_values(response) if isinstance(v, dict)]
+        found = objects[0] if objects else {}
+        share = sum(found.get(k) == target[k] for k in target) / len(target)
+        return {"ok": int(any(obj == target for obj in objects)), "line_share": share}
     want, have = _lines(gold), _lines(response)
     position, matched = 0, 0
     for line in want:
@@ -458,20 +504,247 @@ def score(kind: str, response: str, gold: str) -> dict[str, Any]:
     return {"ok": int(matched == len(want)), "line_share": present / len(want)}
 
 
+def _date(m: re.Match[str]) -> str:
+    return f"{m[1]}-{int(m[2]):02d}-{int(m[3]):02d}"
+
+
+def canon(text: str, stars: bool = False) -> str:
+    """``text`` in one notation, for matching facts (module docstring): NFKC; code marks, and emphasis marks unless
+    ``stars`` (``pii_mask``'s masks are stars), removed; dates as YYYY-MM-DD and a month and day as MM-DD (a weekday
+    in brackets dropped), times as HH:MM, amounts in man won as won; then whitespace removed (one space kept between
+    two digits), thousands separators and colons that are not between digits removed; lower case."""
+    text = unicodedata.normalize("NFKC", text).replace("`", "")
+    if not stars:
+        text = text.replace("*", "").replace("__", "")
+    text = re.sub(r"(?<!\d)(\d{4})\s*\ub144\s*(\d{1,2})\s*\uc6d4\s*(\d{1,2})\s*\uc77c" + _WEEKDAY, _date, text)
+    text = re.sub(r"(?<!\d)(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})(?!\d)\.?" + _WEEKDAY, _date, text)
+    text = re.sub(r"(?<!\d)(\d{1,2})\s*\uc6d4\s*(\d{1,2})\s*\uc77c" + _WEEKDAY,
+                  lambda m: f"{int(m[1]):02d}-{int(m[2]):02d}", text)
+    text = re.sub(r"(\d{4}-\d{2}-\d{2})T(?=\d)", r"\1 ", text)
+    text = re.sub(r"(?<!\d)(\d{1,2})\s*\uc2dc\s*(\d{1,2})\s*\ubd84", lambda m: f"{int(m[1]):02d}:{int(m[2]):02d}", text)
+    text = re.sub(r"(?<![\d:])(\d{1,2}):(\d{2})(?!\d)", lambda m: f"{int(m[1]):02d}:{m[2]}", text)
+    text = re.sub(r"(?<![\d,])(\d{1,3}(?:,\d{3})+|\d+)\s*\ub9cc\s*\uc6d0",
+                  lambda m: f"{int(m[1].replace(',', '')) * 10_000}\uc6d0", text)
+    text = re.sub(r"(?<=\d)\s+(?=\d)", "\x00", text.strip())
+    text = re.sub(r"\s+", "", text).replace("\x00", " ")
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    text = re.sub(r"(?<!\d):|:(?!\d)", "", text)
+    return text.lower()
+
+
+def _found(fact: str, text: str) -> bool:
+    """Whether ``fact`` occurs in ``text`` (both canonical) with no digit glued to a digit at either end."""
+    start = text.find(fact)
+    while start >= 0:
+        end = start + len(fact)
+        if not (fact[0].isdigit() and start > 0 and text[start - 1].isdigit()) and \
+                not (fact[-1].isdigit() and end < len(text) and text[end].isdigit()):
+            return True
+        start = text.find(fact, start + 1)
+    return False
+
+
+def _parts(value: str) -> list[str]:
+    """A filled value split where a reader may split it: a list (", "), a range (" ~ "), a name and its department in
+    brackets, a date and its time."""
+    out: list[str] = []
+    for piece in re.split(r",\s+|\s+~\s+", value.strip()):
+        m = re.fullmatch(r"(.+?)\s+\(([^()]+)\)", piece)
+        if m is None:
+            m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}|\d{4}\ub144 \d{1,2}\uc6d4 \d{1,2}\uc77c) (\d{1,2}:\d{2})", piece)
+        out += list(m.groups()) if m else [piece]
+    return [p for p in out if p.strip()]
+
+
+def _fact(values: Sequence[str], scope: str, stars: bool = False) -> Fact | None:
+    kept = tuple(v for v in (canon(x, stars) for x in values) if v)
+    return (kept, scope) if kept else None
+
+
+def _dedupe(facts: Sequence[Fact | None]) -> list[Fact]:
+    out: list[Fact] = []
+    for f in facts:
+        if f is not None and f not in out:
+            out.append(f)
+    return out
+
+
+def _decision(text: str) -> list[str]:
+    for pattern in DECISIONS:
+        m = re.fullmatch(pattern, text)
+        if m:
+            return list(m.groups())
+    return [text]
+
+
+def _markdown_facts(gold: str) -> list[Fact]:
+    lines = gold.splitlines()
+    labels = {canon(x) for x in TABLE_LABELS}
+    facts: list[Fact | None] = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith("#") or _SEPARATOR.fullmatch(s):
+            continue
+        if s.startswith("|"):
+            if i + 1 < len(lines) and _SEPARATOR.fullmatch(lines[i + 1].strip()):
+                continue                                    # a table's header row
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            facts.append(_fact([c for c in cells if canon(c) not in labels], "line"))
+            continue
+        m = re.fullmatch(r"-\s+\[[ xX]?\]\s+(.+)", s)
+        if m:                                               # a checklist item, its cells without their labels
+            cells = [re.sub(r"^[^\d:|][^:|]{0,7}:\s*", "", c.strip()) for c in m[1].split("|")]
+            facts.append(_fact(cells, "line"))
+            continue
+        m = re.fullmatch(r"\d+\.\s+(.+)", s)
+        if m:
+            facts.append(_fact(_decision(m[1]), "line"))
+            continue
+        m = re.fullmatch(r"-\s+([^:]+):\s*(.+)", s)
+        if m:
+            facts += [_fact([v], "any") for v in _parts(m[2])]
+        # any other line is a fixed sentence of the house template (expense_report's last line)
+    return _dedupe(facts)
+
+
+def _policy_facts(gold: str) -> list[Fact]:
+    answer = re.search(r"([\d,]+\uc6d0)\uc785\ub2c8\ub2e4", gold)
+    basis = re.search(r"\uc81c(\d+)\uc870\((.+?)\)\uc5d0 \ub530\ub77c (.+?)\uc758 .+?(?:\uc740|\ub294) ([\d,]+\uc6d0)\uc774\uba70, (\d+(?:\ubc15|\uc77c))\uc774\ubbc0\ub85c", gold)
+    note = re.search(r"\(\uc81c(\d+)\uc870\)\.?\s*$", gold)
+    if not (answer and basis and note):
+        raise ValueError("not a policy_qa gold response")
+    values = [answer[1], f"\uc81c{basis[1]}\uc870", basis[2], basis[3], basis[4], basis[5], f"\uc81c{note[1]}\uc870"]
+    return _dedupe([_fact([v], "any") for v in values])
+
+
+def _pii_facts(gold: str) -> list[Fact]:
+    facts: list[Fact | None] = []
+    for line in gold.splitlines():
+        s = line.strip()
+        time = re.match(r"(\d{2}:\d{2})\s", s)
+        if time:
+            facts.append(_fact([time[1]], "any", stars=True))
+        facts += [_fact([mask], "any", stars=True) for mask in re.findall(_MASKS, s)]
+        facts += [_fact([f"{label} {n}\uac74"], "any", stars=True)
+                  for label, n in re.findall(r"(\uc774\ub984|\uc804\ud654\ubc88\ud638|\uc774\uba54\uc77c) (\d+)\uac74", s)]
+    return _dedupe(facts)
+
+
+def gold_facts(kind: str, gold: str) -> list[Fact]:
+    """The facts of a gold response (module docstring): each a tuple of canonical values and the scope in which
+    they must be found together ("json": the values of one JSON object or array; "line": one line or list item;
+    "any": anywhere)."""
+    if kind in JSON_KINDS:
+        target = next(v for v in _json_values(gold) if isinstance(v, dict))
+        values = [str(item) for v in target.values() for item in (v if isinstance(v, list) else [v])]
+        return _dedupe([_fact([p], "json") for v in values for p in _parts(v)])
+    if kind == "policy_qa":
+        return _policy_facts(gold)
+    if kind == "pii_mask":
+        return _pii_facts(gold)
+    return _markdown_facts(gold)
+
+
+def _leaves(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _leaves(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _leaves(v)
+    elif value is not None:
+        yield str(value)
+
+
+def _units(lines: Sequence[str]) -> list[str]:
+    """Each line with the lines below it that are indented more (a list item and its sub-items)."""
+    units = []
+    for i, line in enumerate(lines):
+        indent = len(line) - len(line.lstrip())
+        block = [line]
+        for below in lines[i + 1:]:
+            if len(below) - len(below.lstrip()) <= indent:
+                break
+            block.append(below)
+        units.append(" ".join(block))
+    return units
+
+
+def raw_pii(prompt: str, gold: str) -> list[str]:
+    """The personal data of a ``pii_mask`` task's input: its phone numbers and e-mail addresses, and the names that
+    the gold response masks (the input's word where the gold's word is a masked name, line by line)."""
+    text = prompt.split("\n\n", 1)[-1]
+    raw = set(re.findall(r"010-\d{4}-\d{4}", text)) | set(re.findall(_EMAIL, text))
+    masked = [line for line in gold.splitlines() if line.strip()]
+    for source, line in zip(text.splitlines(), masked, strict=False):
+        words, masks = source.split(), line.split()
+        if len(words) == len(masks):
+            raw |= {w for w, m in zip(words, masks, strict=True) if w != m and re.fullmatch(r"[\uac00-\ud7a3]\*+", m)}
+    return sorted(raw)
+
+
+def content(kind: str, response: str, gold: str, prompt: str | None = None) -> dict[str, Any]:
+    """The amended rule (module docstring): ``ok`` (1 if every fact of the gold is found where its scope says and,
+    for ``pii_mask`` given its ``prompt``, none of the input's personal data is left), ``fact_share``, ``facts``,
+    the ``missing`` facts and the personal data ``left``."""
+    response = clean(response)
+    facts = gold_facts(kind, gold)
+    stars = kind == "pii_mask"
+    found: list[Fact] = []
+    if kind in JSON_KINDS:
+        for value in _json_values(response):
+            leaves = [canon(x) for x in _leaves(value)]
+            hits = [f for f in facts if all(any(_found(v, leaf) for leaf in leaves) for v in f[0])]
+            if len(hits) > len(found):
+                found = hits
+            if len(found) == len(facts):
+                break
+    else:
+        lines = [line for line in response.splitlines() if line.strip()]
+        whole = "\n".join(canon(line, stars) for line in lines)
+        units = [canon(u, stars) for u in _units(lines)]
+        for f in facts:
+            if f[1] == "any":
+                hit = all(_found(v, whole) for v in f[0])
+            else:
+                hit = any(all(_found(v, u) for v in f[0]) for u in units)
+            if hit:
+                found.append(f)
+    left: list[str] = []
+    if kind == "pii_mask" and prompt is not None:
+        text = canon(response, stars=True)
+        left = [r for r in raw_pii(prompt, gold) if _found(canon(r, stars=True), text)]
+    return {"ok": int(len(found) == len(facts) and not left), "fact_share": len(found) / len(facts),
+            "facts": len(facts), "missing": [" ".join(f[0]) for f in facts if f not in found], "left": left}
+
+
+def score(kind: str, response: str, gold: str, prompt: str | None = None) -> dict[str, Any]:
+    """One response against its gold under both rules (module docstring): ``house`` and ``line_share`` (the
+    registered rule), ``content``, ``fact_share``, ``missing`` and ``left`` (the amendment)."""
+    h, c = house(kind, response, gold), content(kind, response, gold, prompt)
+    return {"house": h["ok"], "line_share": h["line_share"], "content": c["ok"], "fact_share": c["fact_share"],
+            "missing": c["missing"], "left": c["left"]}
+
+
 def score_many(rows: Sequence[dict[str, Any]], responses: dict[str, str]) -> dict[str, Any]:
-    """Scores of the responses (by id) to office tasks: the share that scores 1, overall and by kind."""
+    """Scores of the responses (by id) to office tasks (rows with ``kind``, ``gold`` and ``prompt``): the share that
+    scores 1 under each rule, overall, by kind and by phrasing, and each response's scores."""
     scored = []
     for row in rows:
         if row["id"] in responses:
-            s = score(row["kind"], responses[row["id"]], row["gold"])
+            s = score(row["kind"], responses[row["id"]], row["gold"], row.get("prompt"))
             scored.append({"id": row["id"], "kind": row["kind"], "held_out_phrasing": row.get("held_out_phrasing"),
                            **s})
-    return {"prompts": len(scored), "ok": _mean([s["ok"] for s in scored]),
-            "line_share": _mean([s["line_share"] for s in scored]),
-            "by_kind": {k: _mean([s["ok"] for s in scored if s["kind"] == k]) for k in KINDS},
-            "held_out_phrasing": _mean([s["ok"] for s in scored if s["held_out_phrasing"]]),
-            "trained_phrasing": _mean([s["ok"] for s in scored if not s["held_out_phrasing"]]),
-            "scored": scored}
+
+    def shares(chosen: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        return {"prompts": len(chosen), "house": _mean([s["house"] for s in chosen]),
+                "content": _mean([s["content"] for s in chosen])}
+
+    return {**shares(scored), "line_share": _mean([s["line_share"] for s in scored]),
+            "fact_share": _mean([s["fact_share"] for s in scored]),
+            "by_kind": {k: shares([s for s in scored if s["kind"] == k]) for k in KINDS},
+            "trained_phrasing": shares([s for s in scored if not s["held_out_phrasing"]]),
+            "held_out_phrasing": shares([s for s in scored if s["held_out_phrasing"]]), "scored": scored}
 
 
 def _mean(values: Sequence[float]) -> float | None:

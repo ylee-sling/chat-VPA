@@ -41,7 +41,10 @@ intermediate file is deleted. ``llama-quantize`` never converts some tensors (``
 converter's type: where that is BF16 and the stock file holds F16 (or the other way round), the tensor is cast in
 place, rounding to nearest even as ggml casts (``retype_halves``; ``docs/e2_qat.md``, 6.11). **Checks (B0, Section
 6.6):** every tensor of the stock file is in the custom file with the same type and shape, and the custom file's Q4_0
-blocks are Q4_0 of the merged checkpoint (``e2_qat_gguf.compare_checkpoint``).
+blocks are Q4_0 of the merged checkpoint (``e2_qat_gguf.compare_checkpoint``). **Survival** (``survival``; 6.13,
+described, not a gate): how much of the LoRA update the bfloat16 merge and the Q4_0 file carry, each change's
+projection on the update and its cosine with it, the Q4_0 blocks and codes that differ from the stock file's, and the
+two files' metadata key by key.
 """
 
 from __future__ import annotations
@@ -62,8 +65,9 @@ import torch
 from torch import Tensor, nn
 
 __all__ = ["LORA_TARGETS", "LoRALinear", "SFTConfig", "add_lora", "batch_loss", "bf16_to_f16", "capped_cross_entropy",
-           "deltas", "f16_to_bf16", "lora_state", "load_lora_state", "merge_checkpoint", "micro_batches", "quantize_like",
-           "retype_halves", "type_overrides", "write_safetensors"]
+           "block_changes", "compare_metadata", "deltas", "f16_to_bf16", "lora_state", "load_lora_state",
+           "merge_checkpoint", "micro_batches", "quantize_like", "retype_halves", "survival", "survival_summary",
+           "survival_terms", "type_overrides", "write_safetensors"]
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 TIMED_AFTER = 5
@@ -830,6 +834,153 @@ def quantize_like(merged: Path, like: Path, llama: Path, out: Path, threads: int
 
 
 # ---------------------------------------------------------------------------------------------
+# How much of the fine-tune reaches the custom file (docs/e2_qat.md, 6.13; described, not a gate)
+# ---------------------------------------------------------------------------------------------
+
+Q4_0_BLOCK_BYTES = 18                       # a float16 scale, then 32 codes of 4 bits
+
+
+def survival_terms(weight: Tensor, delta: Tensor, stock: Tensor, custom: Tensor) -> dict[str, float]:
+    """The float64 sums of some rows of one adapted matrix: ``weight`` the base's rows (its own dtype), ``delta``
+    the LoRA update's (float32), ``stock`` and ``custom`` the two files' dequantised rows (float32). The merge's
+    change is what ``merge_checkpoint`` writes, (W + delta) rounded to the base's dtype, less W; the files' change
+    is the custom file's rows less the stock file's."""
+    w, d = weight.double(), delta.double()
+    m = (weight.float() + delta.float()).to(weight.dtype).double() - w
+    q = custom.double() - stock.double()
+    return {"weights": w.numel(), "ww": float((w * w).sum()), "dd": float((d * d).sum()), "md": float((m * d).sum()),
+            "mm": float((m * m).sum()), "qd": float((q * d).sum()), "qq": float((q * q).sum()),
+            "changed": int((m != 0).sum())}
+
+
+def block_changes(stock: Any, custom: Any) -> dict[str, int]:
+    """Two files' Q4_0 blocks of one tensor (raw bytes) compared: the blocks that differ, the scales that differ, and
+    the codes that differ in the blocks whose scale is the same."""
+    import numpy as np
+
+    a = np.asarray(stock, dtype=np.uint8).reshape(-1, Q4_0_BLOCK_BYTES)
+    b = np.asarray(custom, dtype=np.uint8).reshape(-1, Q4_0_BLOCK_BYTES)
+    if a.shape != b.shape:
+        raise ValueError(f"{a.shape[0]} blocks against {b.shape[0]}")
+    scale = (a[:, :2] != b[:, :2]).any(axis=1)
+
+    def codes(x: Any) -> Any:
+        packed = x[~scale, 2:]
+        return np.concatenate([packed & 0x0F, packed >> 4], axis=1)
+
+    ca, cb = codes(a), codes(b)
+    return {"blocks": int(a.shape[0]), "blocks_changed": int((a != b).any(axis=1).sum()),
+            "scales_changed": int(scale.sum()), "codes": int(ca.size), "codes_changed": int((ca != cb).sum())}
+
+
+def _add(total: dict[str, float], part: Mapping[str, float]) -> None:
+    for key, value in part.items():
+        total[key] = total.get(key, 0) + value
+
+
+def _ratio(a: float, b: float) -> float | None:
+    return a / b if b else None
+
+
+def survival_summary(t: Mapping[str, float]) -> dict[str, Any]:
+    """Sums of ``survival_terms`` and ``block_changes`` as the report gives them (``survival``)."""
+    dd, ww = t.get("dd", 0.0), t.get("ww", 0.0)
+    return {"weights": int(t.get("weights", 0)), "delta_rms_over_weight_rms": math.sqrt(dd / ww) if ww else None,
+            "merge": {"projection": _ratio(t.get("md", 0.0), dd),
+                      "cosine": _ratio(t.get("md", 0.0), math.sqrt(t.get("mm", 0.0) * dd)),
+                      "changed": _ratio(t.get("changed", 0), t.get("weights", 0))},
+            "q4_0": {"projection": _ratio(t.get("qd", 0.0), dd),
+                     "cosine": _ratio(t.get("qd", 0.0), math.sqrt(t.get("qq", 0.0) * dd)),
+                     "blocks_changed": _ratio(t.get("blocks_changed", 0), t.get("blocks", 0)),
+                     "scales_changed": _ratio(t.get("scales_changed", 0), t.get("blocks", 0)),
+                     "codes_changed": _ratio(t.get("codes_changed", 0), t.get("codes", 0))}}
+
+
+def _short(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return f"{len(value)} values" if len(value) > 4 else [_short(v) for v in value]
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def compare_metadata(stock: Any, custom: Any) -> dict[str, Any]:
+    """Two GGUF files' metadata (gguf-py's readers), key by key, the layout's own ``GGUF.`` keys left out: the keys
+    whose values differ (a short form of each) and the keys that one file only has; ``same`` if nothing differs
+    outside ``general.`` (names and provenance)."""
+    from chat_vpa.e2_qat_gguf import _field, _jsonable
+
+    a = {k for k in stock.fields if not k.startswith("GGUF.")}
+    b = {k for k in custom.fields if not k.startswith("GGUF.")}
+    differ = {}
+    for key in sorted(a & b):
+        mine, theirs = _jsonable(_field(custom, key)), _jsonable(_field(stock, key))
+        if mine != theirs:
+            differ[key] = {"stock": _short(theirs), "custom": _short(mine)}
+    behaviour = [k for k in [*differ, *(a ^ b)] if not k.startswith("general.")]
+    return {"same": not behaviour, "differ": differ, "only_stock": sorted(a - b), "only_custom": sorted(b - a)}
+
+
+def survival(base: Path, adapter: Mapping[str, Any], custom: Path, stock: Path, rows: int = 1_024) -> dict[str, Any]:
+    """How much of the fine-tune's update reaches the custom file (``docs/e2_qat.md``, 6.13; described, not a gate).
+    For every adapted matrix that both files hold: the update delta = (alpha / rank) B A (float32); the bfloat16
+    merge's change, (W + delta) in the base's dtype less W; and the files' change, the custom file's dequantised
+    tensor less the stock file's (the stock file is Q4_0 of the same base: 4.8). Each change is reported as its
+    projection on the update, <change, delta> / <delta, delta> (1 if it carries the update, 0 if it carries none of
+    it), and its cosine with the update (how much of the change is the update rather than rounding), with the share
+    of weights the merge changed and the shares of the Q4_0 blocks, scales and codes (in blocks whose scale is the
+    same) that differ between the files; overall and by projection. An adapted matrix that a file does not hold is
+    listed with its update's norm. The files' metadata are compared key by key (``compare_metadata``)."""
+    from safetensors import safe_open
+
+    from chat_vpa.e2_qat_gguf import _gguf, architecture, gguf_name, reader, row_chunks
+
+    gguf = _gguf()
+    where: dict[str, Path] = {}
+    for shard in _shards(base):
+        with safe_open(str(shard), "pt") as handle:
+            for key in handle.keys():                       # noqa: SIM118 - safe_open has no __iter__
+                where[key] = shard
+    mine, theirs = reader(custom), reader(stock)
+    arch, blocks = architecture(mine)
+    tensor_map = gguf.get_tensor_name_map(arch, blocks)
+    custom_tensors, stock_tensors = {t.name: t for t in mine.tensors}, {t.name: t for t in theirs.tensors}
+    scale = float(adapter["alpha"]) / int(adapter["rank"])
+    overall: dict[str, float] = {}
+    groups: dict[str, dict[str, float]] = {}
+    tensors, skipped = [], []
+    keys = set(where)
+    for name, factors in adapter["layers"].items():
+        delta = scale * (factors["b"].float() @ factors["a"].float())
+        key = _checkpoint_key(name, keys)
+        target = gguf_name(key, tensor_map)
+        if target is None or target not in custom_tensors or target not in stock_tensors:
+            skipped.append({"name": name, "delta_norm": float(delta.norm())})
+            continue
+        ct, st = custom_tensors[target], stock_tensors[target]
+        with safe_open(str(where[key]), "pt") as handle:
+            weight = handle.get_tensor(key)
+        width = int(ct.shape[0])
+        weight, delta = weight.reshape(-1, width), delta.reshape(-1, width)
+        sums: dict[str, float] = {}
+        for (start, made), (_, stocked) in zip(row_chunks(ct, rows), row_chunks(st, rows), strict=True):
+            end = start + made.shape[0]
+            _add(sums, survival_terms(weight[start:end], delta[start:end], stocked, made))
+        if ct.tensor_type.name == "Q4_0" and st.tensor_type.name == "Q4_0":
+            _add(sums, block_changes(st.data, ct.data))
+        _add(overall, sums)
+        _add(groups.setdefault(name.rsplit(".", 1)[-1], {}), sums)
+        tensors.append({"name": name, "gguf": target, "type": ct.tensor_type.name, **survival_summary(sums)})
+    return {"base": str(base), "custom": str(custom), "stock": str(stock), "matrices": len(tensors),
+            "overall": survival_summary(overall),
+            "by_projection": {k: survival_summary(v) for k, v in sorted(groups.items())}, "tensors": tensors,
+            "skipped": skipped, "metadata": compare_metadata(theirs, mine)}
+
+
+def _g(x: float | None, digits: int = 3) -> str:
+    return "--" if x is None else f"{x:.{digits}f}"
+
+
+# ---------------------------------------------------------------------------------------------
 # The command line
 # ---------------------------------------------------------------------------------------------
 
@@ -870,6 +1021,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--threads", type=int, default=8)
     s.add_argument("--keep-intermediate", action="store_true")
+    s = sub.add_parser("survival", help="how much of the fine-tune's update reaches the custom file (described)")
+    s.add_argument("--base", type=Path, required=True)
+    s.add_argument("--run", type=Path, required=True, help="the SFT run (its adapter.pt)")
+    s.add_argument("--custom", type=Path, required=True)
+    s.add_argument("--stock", type=Path, required=True)
+    s.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
     if args.cmd == "data":
         build_data(args.base, args.stage1, args.out, args.office, args.replay, args.held_office, args.held_replay)
@@ -882,6 +1039,18 @@ def main(argv: list[str] | None = None) -> int:
               f"{info['relative_change_max']:.4f}", flush=True)
     elif args.cmd == "quantize":
         quantize_like(args.merged, args.like, args.llama, args.out, args.threads, args.keep_intermediate)
+    elif args.cmd == "survival":
+        adapter = torch.load(args.run / "adapter.pt", map_location="cpu", weights_only=False)
+        report = survival(args.base, adapter, args.custom, args.stock)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2))
+        o = report["overall"]
+        print(f"{args.out}: {report['matrices']} matrices ({len(report['skipped'])} not in the files); the update is "
+              f"{_g(o['delta_rms_over_weight_rms'], 5)} of the weights (root mean squares); the bfloat16 merge carries "
+              f"{_g(o['merge']['projection'])} of it (cosine {_g(o['merge']['cosine'])}), the Q4_0 file against the "
+              f"stock file {_g(o['q4_0']['projection'])} (cosine {_g(o['q4_0']['cosine'])}; "
+              f"{_g(o['q4_0']['blocks_changed'], 4)} of the blocks differ); metadata the same: "
+              f"{report['metadata']['same']}", flush=True)
     return 0
 
 

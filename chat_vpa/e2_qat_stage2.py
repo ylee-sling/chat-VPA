@@ -35,10 +35,15 @@ order. Plan ``a``: on the stock file and the sealed prompts, plain decoding, Goo
 sequential arm, each at G = 2 (each one's best G on the L4 in Stage 1), then plain decoding of the first 64 sealed
 prompts in reverse order.
 
-**The format gate** (``fmt``; F1, F2): the custom file's plain responses to the office tasks score at least 0.5
-(``e2_qat_office.score``), and neither its loops (a response cut by the budget whose last 64 tokens repeat with a
-period of at most 32) nor its Korean (the share of Hangul among the letters of a response to an IFEval-Ko prompt, at
-least half) are worse than the stock file's by more than 0.10. If F fails, Arm B stops before its rollouts.
+**The format gate** (``fmt``; F1, F2): each response ends at its first end-of-turn or end-of-text token
+(``end_ids``); the custom file's plain responses to the office tasks score at least 0.5 under the content rule
+(``e2_qat_office.content``: the author's amendment of 6 December 2026, D29; the registered house rule,
+``e2_qat_office.house``, is read beside it for both files), and neither its loops (a response cut by the budget whose
+last 64 tokens repeat with a period of at most 32) nor its Korean (the share of Hangul among the letters of a response
+to an IFEval-Ko prompt, at least half) are worse than the stock file's by more than 0.10. If F fails, Arm B stops
+before its rollouts. Described beside it (Section 6.13): the office prompts' ids under the SFT's tokenizer against the
+measurement's (``template_check``) and how much of the fine-tune's update reaches the custom file
+(``e2_qat_target.survival``, ``target/survival.json``).
 
 **Counts** (``count``): Google's two assistants and both sequential arms (Stage 1's ``seq``, Stage 2's ``seq2``) on
 the custom file's mirror (float32, the CPU backend's activation rules) along ``b/plain-1``'s responses, and ``seq2``
@@ -90,9 +95,10 @@ from chat_vpa.e2_qat_stage0 import (
     speedup,
 )
 
-__all__ = ["A_DRAFTERS", "B_DRAFTERS", "PLANS", "SEALED_G", "find_standins", "hangul_share", "loops", "plan_a",
-           "plan_b", "plan_f", "read_format", "read_stage2", "remove_standins", "render", "sealed_rows",
-           "standin_tables", "tiny_sealed"]
+__all__ = ["A_DRAFTERS", "B_DRAFTERS", "PLANS", "SEALED_G", "end_ids", "find_standins", "format_lines",
+           "hangul_share", "loops", "plan_a", "plan_b", "plan_f", "read_format", "read_stage2", "remove_standins",
+           "render", "sealed_rows", "standin_tables", "survival_overview", "template_check", "tiny_sealed",
+           "until_end"]
 
 N_PREDICT = 512
 GATE_G = 4                      # B2's and B3's acceptance and parity are read at G = 4 (Stage 1's GATE_G)
@@ -365,8 +371,39 @@ def _response(record: Mapping[str, Any]) -> list[int]:
     return tokens[:-1] if record.get("stop_type") == "eos" and tokens else tokens
 
 
+def end_ids(tokenizer: Any) -> set[int]:
+    """The ids of the end-of-turn and end-of-text tokens that ``tokenizer`` has (``e2_qat_office.END_MARKERS``) and
+    its end-of-sequence id: a response ends at the first of them (what follows is not the response)."""
+    from chat_vpa.e2_qat_office import END_MARKERS
+
+    vocab = tokenizer.get_vocab()
+    ids = {int(vocab[m]) for m in END_MARKERS if m in vocab}
+    if tokenizer.eos_token_id is not None:
+        ids.add(int(tokenizer.eos_token_id))
+    return ids
+
+
+def until_end(ids: Sequence[int], ends: set[int]) -> list[int]:
+    """``ids`` up to the first of ``ends``."""
+    for i, t in enumerate(ids):
+        if t in ends:
+            return list(ids[:i])
+    return list(ids)
+
+
+def template_check(rows: Sequence[Mapping[str, Any]], tokenizer: Any) -> dict[str, Any]:
+    """Whether a tokenizer (the base checkpoint's, with which the SFT data's office prompts were written) gives the
+    office prompts the ids that the measurement sends (``b.jsonl``, written with the target's): described."""
+    from chat_vpa.e1_common import chat_ids
+
+    office = [r for r in rows if "office" in r["sets"]]
+    same = sum(chat_ids(tokenizer, r["prompt"]) == list(r["ids"]) for r in office)
+    return {"prompts": len(office), "identical": same}
+
+
 def read_format(run: Path, decode: Any) -> dict[str, Any]:
-    """F1 and F2 (module docstring) from the cells of plan ``f``; ``decode`` turns token ids into text."""
+    """F1 and F2 (module docstring) from the cells of plan ``f``; ``decode`` turns a response's token ids (the stop
+    token removed) into its text."""
     from chat_vpa.e2_qat_office import score_many
 
     run = Path(run)
@@ -383,7 +420,8 @@ def read_format(run: Path, decode: Any) -> dict[str, Any]:
         looped = [loops(_response(r), r.get("stop_type") != "eos") for r in records]
         shares = [hangul_share(texts[r["id"]]) for r in records if r["id"] in korean_dev]
         korean = [s is not None and s >= 0.5 for s in shares]
-        sides[name] = {"office_ok": scores["ok"], "office_line_share": scores["line_share"],
+        sides[name] = {"office_content": scores["content"], "office_house": scores["house"],
+                       "office_fact_share": scores["fact_share"], "office_line_share": scores["line_share"],
                        "office_by_kind": scores["by_kind"], "office_held_out_phrasing": scores["held_out_phrasing"],
                        "office_trained_phrasing": scores["trained_phrasing"],
                        "loops": sum(looped) / len(looped) if looped else None, "looped": int(sum(looped)),
@@ -392,11 +430,13 @@ def read_format(run: Path, decode: Any) -> dict[str, Any]:
                        "mean_length": sum(len(_response(r)) for r in records) / len(records),
                        "scored": scores["scored"]}
     s, c = sides["stock"], sides["custom"]
-    f1 = c["office_ok"] is not None and c["office_ok"] >= F1_MIN
+    f1 = c["office_content"] is not None and c["office_content"] >= F1_MIN
     loop_ok = c["loops"] is not None and s["loops"] is not None and c["loops"] <= s["loops"] + F2_MARGIN
     korean_ok = c["korean"] is None or s["korean"] is None or c["korean"] >= s["korean"] - F2_MARGIN
     same = exactness(custom, stock)
-    return {"f1": {"custom": c["office_ok"], "stock": s["office_ok"], "min": F1_MIN, "holds": f1},
+    return {"f1": {"rule": "content (D29, 6 December 2026)", "custom": c["office_content"],
+                   "stock": s["office_content"], "min": F1_MIN, "holds": f1,
+                   "house": {"custom": c["office_house"], "stock": s["office_house"]}},
             "f2": {"loops": {"custom": c["loops"], "stock": s["loops"], "holds": loop_ok},
                    "korean": {"custom": c["korean"], "stock": s["korean"], "holds": korean_ok},
                    "margin": F2_MARGIN, "holds": loop_ok and korean_ok},
@@ -404,19 +444,38 @@ def read_format(run: Path, decode: Any) -> dict[str, Any]:
             "identical_to_stock": {"prompts": same["prompts"], "identical": same["identical"]}}
 
 
+def survival_overview(path: Path) -> dict[str, Any] | None:
+    """The overall lines of ``e2_qat_target.survival``'s report (``target/survival.json``), if it was written."""
+    if not Path(path).exists():
+        return None
+    report = json.loads(Path(path).read_text())
+    return {"overall": report.get("overall"), "metadata": report.get("metadata", {}).get("same"),
+            "metadata_differ": sorted(report.get("metadata", {}).get("differ", {}))}
+
+
 def fmt(args: argparse.Namespace) -> int:
     import transformers
 
     run = Path(args.run)
     tokenizer = transformers.AutoTokenizer.from_pretrained(_models(Path(args.stage0))["hf_target"])
-    result = read_format(run, lambda ids: tokenizer.decode(ids, skip_special_tokens=True))
-    _write_json(run / "format.json", result)
+    ends = end_ids(tokenizer)
+    result = read_format(run, lambda ids: tokenizer.decode(until_end(ids, ends), skip_special_tokens=True))
     if result["holds"] is None:
+        _write_json(run / "format.json", result)
         print(f"F: {result['reading']}", file=sys.stderr)
         return 1
-    print(f"F1: the custom file answers {_f(result['f1']['custom'])} of the office tasks in the house format "
-          f"(the stock file {_f(result['f1']['stock'])}; at least {F1_MIN}): "
-          f"{'holds' if result['f1']['holds'] else 'DOES NOT HOLD'}", file=sys.stderr)
+    try:
+        base = transformers.AutoTokenizer.from_pretrained(str(base_checkpoint(Path(args.stage0))))
+        result["template"] = template_check(_prompt_rows(run, "b"), base)
+    except (OSError, SystemExit, ValueError) as error:
+        result["template"] = {"reading": f"not read: {error}"}
+    result["survival"] = survival_overview(run / "target" / "survival.json")
+    _write_json(run / "format.json", result)
+    f1 = result["f1"]
+    print(f"F1: the custom file answers {_f(f1['custom'])} of the office tasks with their content (the stock file "
+          f"{_f(f1['stock'])}; at least {F1_MIN}; D29): {'holds' if f1['holds'] else 'DOES NOT HOLD'}; in the house "
+          f"format (the registered rule) {_f(f1['house']['custom'])} (the stock file {_f(f1['house']['stock'])})",
+          file=sys.stderr)
     f2 = result["f2"]
     print(f"F2: loops {_f(f2['loops']['custom'])} against {_f(f2['loops']['stock'])}, Korean "
           f"{_f(f2['korean']['custom'])} against {_f(f2['korean']['stock'])}: "
@@ -1062,6 +1121,43 @@ def _subset_lines(table: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _phrasings(side: Mapping[str, Any], rule: str) -> str:
+    return (f"trained phrasings {_f(side['office_trained_phrasing'][rule])}, held-out phrasing "
+            f"{_f(side['office_held_out_phrasing'][rule])}")
+
+
+def format_lines(fm: Mapping[str, Any]) -> list[str]:
+    """The report's lines on F1 and its diagnostics (Section 6.13)."""
+    c, s, f1 = fm["sides"]["custom"], fm["sides"]["stock"], fm["f1"]
+    if "house" not in f1:                                   # a format.json read before D29 (the house rule alone)
+        return [f"- F1 (the house format, read before D29): the custom file {_f(f1['custom'])}, the stock file "
+                f"{_f(f1['stock'])} (*measured*; at least {F1_MIN}): {_state_word(f1['holds'])}."]
+    lines = [f"- F1 (D29: the office tasks' content): the custom file {_f(f1['custom'])} ({_phrasings(c, 'content')}), "
+             f"the stock file {_f(f1['stock'])} ({_phrasings(s, 'content')}) (*measured*; at least {F1_MIN}): "
+             f"{_state_word(f1['holds'])}. The registered rule (the house format), described: the custom file "
+             f"{_f(f1['house']['custom'])} ({_phrasings(c, 'house')}), the stock file {_f(f1['house']['stock'])}.",
+             "  By kind, content / house, the custom file against the stock file: " + "; ".join(
+                 f"{k} {_f(c['office_by_kind'][k]['content'])}/{_f(c['office_by_kind'][k]['house'])} against "
+                 f"{_f(s['office_by_kind'][k]['content'])}/{_f(s['office_by_kind'][k]['house'])}"
+                 for k in c["office_by_kind"]) + "."]
+    template = fm.get("template") or {}
+    if "identical" in template:
+        lines.append(f"- F's prompts (described): {template['identical']}/{template['prompts']} office prompts have "
+                     f"the same ids under the SFT's tokenizer (the base checkpoint's) as under the measurement's.")
+    survival = fm.get("survival")
+    if survival and survival.get("overall"):
+        o = survival["overall"]
+        metadata = "the same" if survival.get("metadata") else "differ: " + ", ".join(survival["metadata_differ"])
+        lines.append(f"- The fine-tune's update in the custom file (described; target/survival.json): the bfloat16 "
+                     f"merge carries {_f(o['merge']['projection'])} of it (cosine {_f(o['merge']['cosine'])}, "
+                     f"{_f(o['merge']['changed'], 4)} of the weights changed); the Q4_0 file against the stock file "
+                     f"{_f(o['q4_0']['projection'])} (cosine {_f(o['q4_0']['cosine'])}; "
+                     f"{_f(o['q4_0']['blocks_changed'], 4)} of the blocks and {_f(o['q4_0']['codes_changed'], 4)} of "
+                     f"the codes differ); the update's size {_f(o['delta_rms_over_weight_rms'], 5)} of the weights' "
+                     f"(root mean squares); the files' metadata {metadata}.")
+    return lines
+
+
 def render(result: Mapping[str, Any], run_dir: Path) -> str:
     """Stage 2 as markdown: what the author pastes back."""
     v = result["verdict"]
@@ -1084,10 +1180,7 @@ def render(result: Mapping[str, Any], run_dir: Path) -> str:
         lines.append(f"- F: {fm.get('reading')}")
     else:
         c, s = fm["sides"]["custom"], fm["sides"]["stock"]
-        lines.append(f"- F1 (the house format): the custom file {_f(fm['f1']['custom'])} of the office tasks "
-                     f"(trained phrasings {_f(c['office_trained_phrasing'])}, held-out phrasing "
-                     f"{_f(c['office_held_out_phrasing'])}), the stock file {_f(fm['f1']['stock'])} (*measured*; at "
-                     f"least {F1_MIN}): {_state_word(fm['f1']['holds'])}.")
+        lines += format_lines(fm)
         f2 = fm["f2"]
         lines.append(f"- F2 (no collapse): loops {_f(f2['loops']['custom'])} against the stock file's "
                      f"{_f(f2['loops']['stock'])}, Korean answers to IFEval-Ko {_f(f2['korean']['custom'])} against "
@@ -1224,7 +1317,8 @@ def show(run_dir: Path) -> str:
         return text + ("\n\n" + bundle.read_text() if bundle.exists() else "")
     lines = [f"{run}: stage2.md is not written yet; where the run stands:"]
     for name in ("target/sft-data/data.json", "target/sft/training.json", "target/merged/merge.json",
-                 f"target/{CUSTOM.replace('.gguf', '-quantize.json')}", "format.json", "rollouts/gate.json",
+                 f"target/{CUSTOM.replace('.gguf', '-quantize.json')}", "target/survival.json", "format.json",
+                 "rollouts/gate.json",
                  "train/seq2/final/training.json", "export/seq2/export.json", "count.json", "prompts/sealed.jsonl"):
         lines.append(f"  {name}: {'written' if (run / name).exists() else 'not yet'}")
     for cell in all_cells():

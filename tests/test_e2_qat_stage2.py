@@ -20,9 +20,22 @@ from test_e2_qat_mirror import llama_dir  # the tests' directory is on the path
 from test_e2_qat_stage0 import _record, _write_cell
 
 from chat_vpa import e2_qat_bench, e2_qat_stage2, e2_qat_target
-from chat_vpa.e2_qat_office import INSTRUCTIONS, KINDS, examples, has_batchim, josa, score, score_many
+from chat_vpa.e2_qat_office import (
+    INSTRUCTIONS,
+    KINDS,
+    canon,
+    clean,
+    examples,
+    gold_facts,
+    has_batchim,
+    josa,
+    raw_pii,
+    score,
+    score_many,
+)
 from chat_vpa.e2_qat_stage2 import (
     SEALED_G,
+    end_ids,
     hangul_share,
     loops,
     plan_a,
@@ -32,19 +45,25 @@ from chat_vpa.e2_qat_stage2 import (
     read_stage2,
     render,
     sealed_rows,
+    template_check,
+    until_end,
 )
 from chat_vpa.e2_qat_target import (
     LoRALinear,
     SFTConfig,
     add_lora,
     batch_loss,
+    block_changes,
     capped_cross_entropy,
+    compare_metadata,
     compare_types,
     deltas,
     lora_state,
     merge_checkpoint,
     micro_batches,
     sft_record,
+    survival_summary,
+    survival_terms,
     type_overrides,
 )
 
@@ -57,29 +76,30 @@ transformers = pytest.importorskip("transformers")
 
 
 def test_every_gold_response_scores_itself() -> None:
-    for task in examples(70, "test-gold", "eval"):
-        s = score(task["kind"], task["gold"], task["gold"])
-        assert s == {"ok": 1, "line_share": 1.0}, task["id"]
+    for task in examples(140, "test-gold", "eval"):
+        s = score(task["kind"], task["gold"], task["gold"], task["prompt"])
+        assert s == {"house": 1, "line_share": 1.0, "content": 1, "fact_share": 1.0, "missing": [], "left": []}, \
+            task["id"]
 
 
 def test_scores_accept_chatter_and_reject_changes() -> None:
     rows = examples(14, "test-score", "train")
     meeting = next(r for r in rows if r["kind"] == "meeting")
     chatty = "\uc694\uc57d\ud588\uc2b5\ub2c8\ub2e4.\n\n" + meeting["gold"] + "\n\n\ub3c4\uc6c0\uc774 \ub418\uc5c8\uae30\ub97c \ubc14\ub78d\ub2c8\ub2e4."
-    assert score("meeting", chatty, meeting["gold"])["ok"] == 1
+    assert score("meeting", chatty, meeting["gold"])["house"] == 1
     lines = meeting["gold"].splitlines()
     dropped = "\n".join(lines[:2] + lines[3:])
-    assert score("meeting", dropped, meeting["gold"])["ok"] == 0
-    assert score("meeting", "\n".join(reversed(lines)), meeting["gold"])["ok"] == 0       # the order counts
+    assert score("meeting", dropped, meeting["gold"])["house"] == 0
+    assert score("meeting", "\n".join(reversed(lines)), meeting["gold"])["house"] == 0    # the order counts
     email = next(r for r in rows if r["kind"] == "email_json")
     obj = json.loads(email["gold"].split("```json", 1)[1].split("```", 1)[0])
-    assert score("email_json", json.dumps(obj, ensure_ascii=False), email["gold"])["ok"] == 1   # fenced or not
+    assert score("email_json", json.dumps(obj, ensure_ascii=False), email["gold"])["house"] == 1  # fenced or not
     first = next(iter(obj))
     changed = {**obj, first: str(obj[first]) + "x"}
     s = score("email_json", "```json\n" + json.dumps(changed, ensure_ascii=False) + "\n```", email["gold"])
-    assert s["ok"] == 0 and s["line_share"] == pytest.approx((len(obj) - 1) / len(obj))
+    assert s["house"] == 0 and s["line_share"] == pytest.approx((len(obj) - 1) / len(obj))
     many = score_many(rows[:7], {r["id"]: r["gold"] for r in rows[:7]})
-    assert many["ok"] == 1.0 and many["prompts"] == 7 and set(many["by_kind"]) == set(KINDS)
+    assert many["house"] == many["content"] == 1.0 and many["prompts"] == 7 and set(many["by_kind"]) == set(KINDS)
 
 
 def test_examples_are_seeded_and_take_the_kinds_in_turn() -> None:
@@ -104,6 +124,157 @@ def test_korean_particles() -> None:
     assert josa("\ud68c\uc758", "\uc744/\ub97c") == "\ud68c\uc758\ub97c"
     assert josa("3", "\uc744/\ub97c") == "3\uc744" and josa("2", "\uc774/\uac00") == "2\uac00"
     assert josa("1", "\uc73c\ub85c/\ub85c") == "1\ub85c" and josa("6", "\uc73c\ub85c/\ub85c") == "6\uc73c\ub85c"
+
+
+# ---------------------------------------------------------------------------------------------
+# Both rules (6.13): the registered house rule, and the content rule of the author's amendment (D29)
+# ---------------------------------------------------------------------------------------------
+
+EVAL = examples(64, "eval", "eval")             # the measurement's office tasks (b.jsonl's)
+
+# f/custom's responses on the server (6 December 2026): eval/2's as the author pasted it, eval/1's and eval/0's
+# written out from his description (the input's labels as keys; minutes under another heading, every value kept)
+QUOTED_INCIDENT = ('{"\uc0ac\uace0 \uc720\ud615": "\uc545\uc131\ucf54\ub4dc \uac10\uc5fc", "\ubc1c\uc0dd \uc77c\uc2dc": "2027-03-09 01:11", "\ud0d0\uc9c0 \uacbd\ub85c": "\uc0ac\uc6a9\uc790 \uc2e0\uace0", '
+                   '"\uc2ec\uac01\ub3c4": "\uc911\uac04", "\ucc98\ub9ac \uc0c1\ud0dc": "\uc870\uce58 \uc644\ub8cc", "\uc870\uce58 \uc0ac\ud56d": ["\ube44\ubc00\ubc88\ud638 \ucd08\uae30\ud654", "\ubc31\uc2e0 \uc815\ubc00 \uac80\uc0ac", '
+                   '"\uad00\ub828 \uba54\uc77c \ucc28\ub2e8"], "\uc601\ud5a5 \uc790\uc0b0": "\ud30c\uc77c \uc11c\ubc84 5\ub300"}<turn|>')
+LABELLED_EMAIL = {"\uc81c\ubaa9": "[\uace0\uac1d \ub9cc\uc871\ub3c4 \uc870\uc0ac] \uc77c\uc815 \ud655\uc778 \uc694\uccad", "\ubcf4\ub0b8 \uc0ac\ub78c": "\uc624\ud558\uc740 (\ubcf4\uc548\ud300)", "\ubc1b\ub294 \uc0ac\ub78c": "\uc601\uc5c5\ud300 \ub2f4\ub2f9\uc790",
+                  "\uc694\uccad \uc0ac\ud56d": ["\ub2f4\ub2f9\uc790 \uc5f0\ub77d\ucc98\ub97c \ud68c\uc2e0", "\uac80\ud1a0 \uc758\uacac\uc744 \uba54\uc77c\ub85c \uc804\ub2ec", "\ucc38\uc11d \uac00\ub2a5 \uc5ec\ubd80\ub97c \ud68c\uc2e0"],
+                  "\ud68c\uc2e0 \uae30\ud55c": "2026\ub144 5\uc6d4 21\uc77c", "\ubb38\uc758\ucc98": "010-2134-2962"}
+RESTYLED_MINUTES = """## \uc0ac\ub0b4 \ud68c\uc758\ub85d
+
+**\uc77c\uc2dc:** 2027\ub144 7\uc6d4 29\uc77c 14:00
+**\uc7a5\uc18c:** 3\uce35 \ub300\ud68c\uc758\uc2e4
+**\ucc38\uc11d\uc790:** \uc548\uc2dc\uc6b0, \uc2e0\ud0dc\uc724, \uc815\uc2b9\ubbfc, \uc815\uc218\ube48, \uc7a5\uc9c0\ubbfc
+**\uc548\uac74:** \uac1c\uc778\uc815\ubcf4 \ubcf4\ud638 \uc810\uac80
+
+### \uacb0\uc815 \uc0ac\ud56d
+- \uc7a5\ube44 \uad50\uccb4 \uc608\uc0b0 1,750\ub9cc \uc6d0 \ud655\uc815
+- \ub2e4\uc74c \ud68c\uc758: 2027\ub144 8\uc6d4 18\uc77c \uac1c\ucd5c
+
+### \ud6c4\uc18d \uc870\uce58
+| \ub2f4\ub2f9\uc790 | \uc5c5\ubb34 | \ub9c8\uac10\uc77c |
+| --- | --- | --- |
+| \uc815\uc2b9\ubbfc | \uc11c\ubc84 \uc811\uadfc \uad8c\ud55c \uc815\ub9ac | 8\uc6d4 27\uc77c (\uae08) |
+| \uc2e0\ud0dc\uc724 | \uace0\uac1d \uc124\ubb38 \uacb0\uacfc \ubd84\uc11d | 8\uc6d4 16\uc77c (\uc6d4) |
+| \uc7a5\uc9c0\ubbfc | \uacc4\uc57d\uc11c \ucd08\uc548 \uac80\ud1a0 | 8\uc6d4 22\uc77c (\uc77c) |"""
+
+
+def test_the_custom_files_responses_under_both_rules() -> None:
+    """eval/0 to 2 are trained phrasings. The registered rule already scores eval/2's pasted response 1 (its keys in
+    another order, no fence, an end marker after it); the content rule also takes eval/1's labels and eval/0's
+    restyled minutes, which the house rule does not."""
+    meeting, email, incident = EVAL[0], EVAL[1], EVAL[2]
+    assert [meeting["kind"], email["kind"], incident["kind"]] == ["meeting", "email_json", "incident_json"]
+    assert not any(r["held_out_phrasing"] for r in EVAL[:7]) and all(r["held_out_phrasing"] for r in EVAL[7:14])
+    s = score(incident["kind"], QUOTED_INCIDENT, incident["gold"])
+    assert s["house"] == 1 and s["content"] == 1
+    labelled = "```json\n" + json.dumps(LABELLED_EMAIL, ensure_ascii=False, indent=2) + "\n```"
+    s = score(email["kind"], labelled, email["gold"])
+    assert s["house"] == 0 and s["line_share"] == pytest.approx(2 / 7) and s["content"] == 1
+    s = score(meeting["kind"], RESTYLED_MINUTES, meeting["gold"])
+    assert s["house"] == 0 and s["content"] == 1 and s["fact_share"] == 1.0
+
+
+def test_content_needs_every_fact_where_it_belongs() -> None:
+    meeting, email, expense, pii = EVAL[0], EVAL[1], EVAL[3], EVAL[5]
+    s = score(meeting["kind"], RESTYLED_MINUTES.replace(", \uc815\uc218\ube48", ""), meeting["gold"])
+    assert s["content"] == 0 and s["missing"] == ["\uc815\uc218\ube48"]
+    swapped = RESTYLED_MINUTES.replace("| \uc815\uc2b9\ubbfc | \uc11c\ubc84", "| \uc2e0\ud0dc\uc724 | \uc11c\ubc84").replace("| \uc2e0\ud0dc\uc724 | \uace0\uac1d", "| \uc815\uc2b9\ubbfc | \uace0\uac1d")
+    s = score(meeting["kind"], swapped, meeting["gold"])         # every name is there, two rows are someone else's
+    assert s["content"] == 0 and s["missing"] == ["\uc815\uc2b9\ubbfc \uc11c\ubc84\uc811\uadfc\uad8c\ud55c\uc815\ub9ac 08-27", "\uc2e0\ud0dc\uc724 \uace0\uac1d\uc124\ubb38\uacb0\uacfc\ubd84\uc11d 08-16"]
+    rows = RESTYLED_MINUTES.splitlines()
+    reordered = "\n".join(rows[:-3] + rows[-1:] + rows[-3:-1])        # the rows in another order: still the content
+    assert score(meeting["kind"], reordered, meeting["gold"])["content"] == 1
+    nested = RESTYLED_MINUTES.replace("| \uc815\uc2b9\ubbfc | \uc11c\ubc84 \uc811\uadfc \uad8c\ud55c \uc815\ub9ac | 8\uc6d4 27\uc77c (\uae08) |",
+                                      "- \ub2f4\ub2f9\uc790: \uc815\uc2b9\ubbfc\n  - \uc5c5\ubb34: \uc11c\ubc84 \uc811\uadfc \uad8c\ud55c \uc815\ub9ac\n  - \uae30\ud55c: 8\uc6d4 27\uc77c")
+    assert score(meeting["kind"], nested, meeting["gold"])["content"] == 1   # a list item and its indented lines
+    assert score(expense["kind"], expense["gold"].replace("**323,500**", "**1,323,500**"), expense["gold"])[
+        "missing"] == ["323500"]                                   # no digit glued to a number
+    bullets = ("\uc815\uc0b0 \ubcf4\uace0\n\uc791\uc131\uc790 \uc815\uc2b9\ubbfc, \uc5f0\uad6c\uac1c\ubc1c\ud300\n\uae30\uac04 2026\ub144 5\uc6d4 3\uc77c\ubd80\ud130 2026\ub144 5\uc6d4 5\uc77c\uae4c\uc9c0 (\uad11\uc8fc \uc9c0\uc0ac \ubc29\ubb38)\n"
+               "- \uc8fc\ucc28\ube44: 203,500\uc6d0\n- \uad50\ud1b5\ube44: 120,000\uc6d0\n\ucd1d\uc561: 323,500\uc6d0")
+    assert score(expense["kind"], bullets, expense["gold"])["content"] == 1
+    phone = "010-6598-8949"
+    s = score(pii["kind"], pii["gold"] + f"\n(\uc6d0\ub798 \ubc88\ud638 {phone})", pii["gold"], pii["prompt"])
+    assert s["house"] == 1 and s["content"] == 0 and s["left"] == [phone]   # the house rule allows other lines
+    assert score(pii["kind"], pii["gold"].replace("\uc724**", "\uc724\u25cb\u25cb"), pii["gold"], pii["prompt"])["content"] == 0
+    obj = dict(LABELLED_EMAIL)
+    del obj["\ubb38\uc758\ucc98"]
+    s = score(email["kind"], json.dumps(obj, ensure_ascii=False), email["gold"])
+    assert s["content"] == 0 and s["missing"] == ["010-2134-2962"]
+    prose = "\n".join(f"{k}: {v}" for k, v in LABELLED_EMAIL.items())       # every value, but no JSON
+    assert score(email["kind"], prose, email["gold"])["content"] == 0
+
+
+def test_responses_end_at_their_first_end_marker() -> None:
+    meeting, email = EVAL[0], EVAL[1]
+    assert clean("abc<turn|>def") == "abc" and clean("abc<end_of_turn>x") == "abc" and clean("abc") == "abc"
+    s = score(meeting["kind"], meeting["gold"] + "\n<turn|>\n" + "\ubaa8\ub974\uaca0\uc2b5\ub2c8\ub2e4", meeting["gold"])
+    assert s["house"] == 1 and s["content"] == 1
+    s = score(meeting["kind"], "<turn|>\n" + meeting["gold"], meeting["gold"])     # after the end: not the response
+    assert s["house"] == 0 and s["content"] == 0
+    obj = json.loads(email["gold"].split("```json", 1)[1].split("```", 1)[0])
+    trailing = json.dumps(obj, ensure_ascii=False) + "\n\n\ud0a4\ub294 {\uc81c\ubaa9, \ubc1c\uc2e0\uc790, ...} \uc785\ub2c8\ub2e4."     # braces after the object
+    s = score(email["kind"], trailing, email["gold"])
+    assert s["house"] == 1 and s["content"] == 1
+
+
+def test_canonical_notation() -> None:
+    assert canon("2027\ub144 7\uc6d4 29\uc77c") == canon("2027-07-29") == canon("2027.7.29") == "2027-07-29"
+    assert canon("8\uc6d4 27\uc77c(\uae08)") == canon("8\uc6d4 27\uc77c (\uae08)") == canon("8 \uc6d4 27 \uc77c") == "08-27"
+    assert canon("1\uc2dc 11\ubd84") == canon("01:11") == canon("1:11") == "01:11"
+    assert canon("2027-03-09T01:11") == canon("2027-03-09 01:11") == "2027-03-09 01:11"
+    assert canon("1,750\ub9cc \uc6d0") == canon("1750\ub9cc\uc6d0") == canon("17,500,000\uc6d0") == "17500000\uc6d0"
+    assert canon("**\ud569\uacc4:** 323,500 \uc6d0") == "\ud569\uacc4323500\uc6d0" and canon("\uc774\ub984: 2\uac74") == "\uc774\ub9842\uac74"
+    assert canon("\uae40**", stars=True) == "\uae40**" and canon("\uae40**") == "\uae40"
+    assert canon("010-2134-2962") == "010-2134-2962" and canon("\ub0b4\uc120 1234") == "\ub0b4\uc1201234"
+    assert canon("M***@Example.com", stars=True) == "m***@example.com"
+
+
+def test_gold_facts_by_hand() -> None:
+    """The facts of the measurement's first seven tasks, read off their gold responses by hand."""
+    assert gold_facts("meeting", EVAL[0]["gold"]) == [
+        (("2027-07-29",), "any"), (("14:00",), "any"), (("3\uce35\ub300\ud68c\uc758\uc2e4",), "any"), (("\uc548\uc2dc\uc6b0",), "any"),
+        (("\uc2e0\ud0dc\uc724",), "any"), (("\uc815\uc2b9\ubbfc",), "any"), (("\uc815\uc218\ube48",), "any"), (("\uc7a5\uc9c0\ubbfc",), "any"),
+        (("\uac1c\uc778\uc815\ubcf4\ubcf4\ud638\uc810\uac80",), "any"), (("\uc7a5\ube44\uad50\uccb4", "17500000\uc6d0"), "line"), (("2027-08-18",), "line"),
+        (("\uc815\uc2b9\ubbfc", "\uc11c\ubc84\uc811\uadfc\uad8c\ud55c\uc815\ub9ac", "08-27"), "line"), (("\uc2e0\ud0dc\uc724", "\uace0\uac1d\uc124\ubb38\uacb0\uacfc\ubd84\uc11d", "08-16"), "line"),
+        (("\uc7a5\uc9c0\ubbfc", "\uacc4\uc57d\uc11c\ucd08\uc548\uac80\ud1a0", "08-22"), "line")]
+    assert gold_facts("email_json", EVAL[1]["gold"]) == [((v,), "json") for v in (
+        "[\uace0\uac1d\ub9cc\uc871\ub3c4\uc870\uc0ac]\uc77c\uc815\ud655\uc778\uc694\uccad", "\uc624\ud558\uc740", "\ubcf4\uc548\ud300", "\uc601\uc5c5\ud300\ub2f4\ub2f9\uc790", "\ub2f4\ub2f9\uc790\uc5f0\ub77d\ucc98\ub97c\ud68c\uc2e0", "\uac80\ud1a0\uc758\uacac\uc744\uba54\uc77c\ub85c\uc804\ub2ec",
+        "\ucc38\uc11d\uac00\ub2a5\uc5ec\ubd80\ub97c\ud68c\uc2e0", "2026-05-21", "010-2134-2962")]
+    assert gold_facts("incident_json", EVAL[2]["gold"]) == [((v,), "json") for v in (
+        "\uc545\uc131\ucf54\ub4dc\uac10\uc5fc", "2027-03-09", "01:11", "\uc0ac\uc6a9\uc790\uc2e0\uace0", "\ud30c\uc77c\uc11c\ubc845\ub300", "\uc911\uac04", "\ube44\ubc00\ubc88\ud638\ucd08\uae30\ud654", "\ubc31\uc2e0\uc815\ubc00\uac80\uc0ac",
+        "\uad00\ub828\uba54\uc77c\ucc28\ub2e8", "\uc870\uce58\uc644\ub8cc")]
+    assert gold_facts("expense_report", EVAL[3]["gold"]) == [
+        (("\uc815\uc2b9\ubbfc",), "any"), (("\uc5f0\uad6c\uac1c\ubc1c\ud300",), "any"), (("2026-05-03",), "any"), (("2026-05-05",), "any"),
+        (("\uad11\uc8fc\uc9c0\uc0ac\ubc29\ubb38",), "any"), (("\uc8fc\ucc28\ube44", "203500"), "line"), (("\uad50\ud1b5\ube44", "120000"), "line"), (("323500",), "line")]
+    assert gold_facts("policy_qa", EVAL[4]["gold"]) == [((v,), "any") for v in (
+        "345000\uc6d0", "\uc81c5\uc870", "\uc219\ubc15\ube44", "\ubd80\uc7a5", "115000\uc6d0", "3\ubc15", "\uc81c2\uc870")]
+    assert gold_facts("pii_mask", EVAL[5]["gold"]) == [((v,), "any") for v in (
+        "11:46", "\uc724**", "010-****-8949", "\uc7a5**", "\ud55c**", "010-****-4587", "\uc774\ub9843\uac74", "\uc804\ud654\ubc88\ud6382\uac74", "\uc774\uba54\uc77c0\uac74")]
+    assert raw_pii(EVAL[5]["prompt"], EVAL[5]["gold"]) == ["010-3669-4587", "010-6598-8949", "\uc724\uc9c0\ud6c8", "\uc7a5\uc2b9\ubbfc", "\ud55c\uc720\uc9c4"]
+    assert gold_facts("todo", EVAL[6]["gold"]) == [
+        (("12-06", "\uacc4\uc57d\uc11c\ucd08\uc548\uac80\ud1a0", "\uc7a5\uac74\uc6b0"), "line"), (("12-06", "\uc11c\ubc84\uc811\uadfc\uad8c\ud55c\uc815\ub9ac", "\uc7a5\uac74\uc6b0"), "line"),
+        (("12-20", "\uc2e0\uaddc\uc785\uc0ac\uc790\uacc4\uc815\ubc1c\uae09", "\uc7a5\uac74\uc6b0"), "line")]
+
+
+def test_copied_facts_are_in_the_input() -> None:
+    """Where the gold copies its values from the input, every fact is in the input: no heading, label or fixed
+    sentence of the house template is taken for a fact."""
+    for task in examples(140, "facts", "eval"):
+        if task["kind"] in ("meeting", "email_json", "incident_json", "todo"):
+            text = canon(task["prompt"].split("\n\n", 1)[1])
+            for values, _ in gold_facts(task["kind"], task["gold"]):
+                assert all(v in text for v in values), (task["id"], values)
+
+
+def test_score_many_by_rule_and_phrasing() -> None:
+    rows = EVAL[:14]
+    responses = {r["id"]: r["gold"] for r in rows[:7]} | {r["id"]: "\ubaa8\ub974\uaca0\uc2b5\ub2c8\ub2e4." for r in rows[7:]}
+    many = score_many(rows, responses)
+    assert many["prompts"] == 14 and many["house"] == many["content"] == 0.5
+    assert many["trained_phrasing"] == {"prompts": 7, "house": 1.0, "content": 1.0}
+    assert many["held_out_phrasing"] == {"prompts": 7, "house": 0.0, "content": 0.0}
+    assert all(many["by_kind"][k] == {"prompts": 2, "house": 0.5, "content": 0.5} for k in KINDS)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -486,6 +657,85 @@ def test_standins_never_go_beside_a_real_download(tmp_path: Path) -> None:
     assert not (real / "e2" / "no_robots" / ".complete").exists()         # its marker was the stand-in's
 
 
+
+# ---------------------------------------------------------------------------------------------
+# How much of the fine-tune reaches the custom file (6.13)
+# ---------------------------------------------------------------------------------------------
+
+def test_survival_terms_against_float64() -> None:
+    g = torch.Generator().manual_seed(0)
+    weight = (torch.randn(6, 64, generator=g) * 0.02).to(torch.bfloat16)
+    delta = torch.randn(6, 64, generator=g) * 1e-4
+    stock = torch.randn(6, 64, generator=g) * 0.02
+    custom = stock + 0.5 * delta + 1e-5 * torch.randn(6, 64, generator=g)
+    t = survival_terms(weight, delta, stock, custom)
+    ww = dd = md = mm = qd = qq = 0.0
+    changed = 0
+    for w, d, a, b in zip(weight.flatten().tolist(), delta.flatten().tolist(), stock.flatten().tolist(),
+                          custom.flatten().tolist(), strict=True):
+        merged = float(torch.tensor(float(torch.tensor(w) + torch.tensor(d))).to(torch.bfloat16))   # float32, then bf16
+        m, q = merged - w, b - a
+        ww, dd, md, mm, qd, qq = ww + w * w, dd + d * d, md + m * d, mm + m * m, qd + q * d, qq + q * q
+        changed += m != 0
+    for key, value in (("ww", ww), ("dd", dd), ("md", md), ("mm", mm), ("qd", qd), ("qq", qq)):
+        assert t[key] == pytest.approx(value, rel=1e-9), key
+    assert t["changed"] == changed and t["weights"] == 6 * 64
+    summary = survival_summary(t)
+    assert summary["merge"]["projection"] == pytest.approx(md / dd) and summary["q4_0"]["projection"] == pytest.approx(qd / dd)
+    assert summary["merge"]["cosine"] == pytest.approx(md / math.sqrt(mm * dd))
+    assert summary["delta_rms_over_weight_rms"] == pytest.approx(math.sqrt(dd / ww))
+    small = survival_summary(survival_terms(weight, delta * 1e-6, stock, stock))       # far below a bfloat16 unit
+    assert small["merge"]["changed"] == 0.0 and small["merge"]["projection"] == 0.0 and small["merge"]["cosine"] is None
+    large = survival_summary(survival_terms(weight, delta * 1e3, stock, stock))        # far above it
+    assert large["merge"]["projection"] == pytest.approx(1.0, abs=0.01) and large["merge"]["cosine"] > 0.99
+
+
+def test_block_changes_by_hand() -> None:
+    import numpy as np
+
+    a = np.random.default_rng(0).integers(0, 256, size=(4, 18), dtype=np.uint8)
+    b = a.copy()
+    b[1, 0] ^= 1                    # block 1: another scale
+    b[2, 2] ^= 0x0F                 # block 2: code 0 (the low half of the first byte of codes)
+    b[2, 5] ^= 0xF0                 # and code 19 (the high half of the fourth)
+    b[3, 17] ^= 0x11                # block 3: codes 15 and 31
+    expected = {"blocks": 4, "blocks_changed": 0, "scales_changed": 0, "codes": 0, "codes_changed": 0}
+    for x, y in zip(a, b, strict=True):
+        expected["blocks_changed"] += bool((x != y).any())
+        if bytes(x[:2]) != bytes(y[:2]):
+            expected["scales_changed"] += 1
+            continue
+        for j in range(16):
+            for shift in (0, 4):
+                expected["codes"] += 1
+                expected["codes_changed"] += (int(x[2 + j]) >> shift & 15) != (int(y[2 + j]) >> shift & 15)
+    assert block_changes(a.reshape(-1), b.reshape(-1)) == expected
+    assert expected == {"blocks": 4, "blocks_changed": 3, "scales_changed": 1, "codes": 96, "codes_changed": 4}
+
+
+class _Field:
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def contents(self) -> object:
+        return self.value
+
+
+class _Reader:
+    def __init__(self, fields: dict) -> None:
+        self.fields = {k: _Field(v) for k, v in fields.items()}
+
+
+def test_compare_metadata() -> None:
+    common = {"GGUF.version": 3, "tokenizer.ggml.eos_token_id": 1, "tokenizer.ggml.tokens": ["a", "b"] * 5}
+    stock = _Reader({**common, "general.name": "stock", "GGUF.kv_count": 4})
+    report = compare_metadata(stock, _Reader({**common, "general.name": "merged", "GGUF.kv_count": 5}))
+    assert report["same"] and list(report["differ"]) == ["general.name"] and not report["only_custom"]
+    report = compare_metadata(stock, _Reader({**common, "general.name": "stock", "tokenizer.ggml.eos_token_id": 106,
+                                              "tokenizer.ggml.eot_token_id": 106}))
+    assert not report["same"] and report["differ"] == {"tokenizer.ggml.eos_token_id": {"stock": "1", "custom": "106"}}
+    assert report["only_custom"] == ["tokenizer.ggml.eot_token_id"]
+
 # ---------------------------------------------------------------------------------------------
 # The plans, the format gate and the sealed prompts
 # ---------------------------------------------------------------------------------------------
@@ -524,7 +774,13 @@ def _b_rows(run: Path) -> list[dict]:
     return rows
 
 
-def _format_cells(run: Path, custom_korean: bool, custom_loops: int = 0) -> dict[int, str]:
+def _relabelled(gold: str) -> str:
+    """A JSON gold response under other keys, unfenced: its content without the house format."""
+    obj = json.loads(gold.split("```json", 1)[1].split("```", 1)[0])
+    return json.dumps({f"\ud56d\ubaa9 {i}": v for i, v in enumerate(obj.values())}, ensure_ascii=False)
+
+
+def _format_cells(run: Path, custom_korean: bool, custom_loops: int = 0, relabel: bool = False) -> dict[int, str]:
     rows = _b_rows(run)
     texts: dict[int, str] = {}
     for side in ("stock", "custom"):
@@ -533,6 +789,8 @@ def _format_cells(run: Path, custom_korean: bool, custom_loops: int = 0) -> dict
             code = 1000 * (side == "custom") + i
             if row["id"].startswith("office/"):
                 texts[code] = row["gold"] if side == "custom" and i < 3 else "\ub2e4\ub978 \ud615\uc2dd\uc758 \ub2f5"
+                if relabel and side == "custom" and row["kind"] in ("email_json", "incident_json"):
+                    texts[code] = _relabelled(row["gold"]) + "<turn|>"
             elif row["lang"] == "ko":
                 texts[code] = "\ud55c\uad6d\uc5b4 \ub2f5" if side == "stock" or custom_korean else "an answer"
             else:
@@ -558,6 +816,47 @@ def test_format_gate_by_hand(tmp_path: Path) -> None:
     texts = _format_cells(tmp_path / "loops", custom_korean=True, custom_loops=2)
     result = read_format(tmp_path / "loops", lambda ids: texts.get(ids[0], "") if ids else "")
     assert result["f2"]["loops"]["custom"] == pytest.approx(0.25) and result["f2"]["loops"]["holds"] is False
+
+
+def test_format_gate_reads_content_and_describes_the_house_format(tmp_path: Path) -> None:
+    """F1 reads the content rule (D29); the registered rule is read beside it for both files, by phrasing and kind."""
+    texts = _format_cells(tmp_path, custom_korean=True, relabel=True)
+    result = read_format(tmp_path, lambda ids: texts.get(ids[0], "") if ids else "")
+    f1, custom = result["f1"], result["sides"]["custom"]
+    assert f1["custom"] == pytest.approx(0.75) and f1["holds"] and f1["rule"].startswith("content")
+    assert f1["house"] == {"custom": pytest.approx(0.25), "stock": 0.0}
+    assert custom["office_by_kind"]["email_json"] == {"prompts": 1, "house": 0.0, "content": 1.0}
+    assert custom["office_trained_phrasing"]["content"] == pytest.approx(0.75)
+    text = "\n".join(e2_qat_stage2.format_lines({**result, "template": {"prompts": 4, "identical": 4}}))
+    assert "the custom file 0.750" in text and "house format), described: the custom file 0.250" in text
+    assert "4/4 office prompts have the same ids" in text
+    first = {"f1": {"custom": 0.016, "stock": 0.0, "min": 0.5, "holds": False}, "sides": {"custom": {}, "stock": {}}}
+    assert e2_qat_stage2.format_lines(first) == [            # a format.json read before D29 still renders
+        "- F1 (the house format, read before D29): the custom file 0.016, the stock file 0.000 (*measured*; at least "
+        "0.5): **does not hold**."]
+
+
+def test_responses_end_at_the_first_end_token() -> None:
+    from chat_vpa.e2_qat_stage0 import _tiny_tokenizer
+
+    tokenizer = _tiny_tokenizer()
+    vocab = tokenizer.get_vocab()
+    ends = end_ids(tokenizer)
+    assert ends == {vocab["<eos>"], vocab["<end_of_turn>"], vocab["<start_of_turn>"]}
+    a = vocab["a"]
+    assert until_end([a, a, vocab["<end_of_turn>"], a], ends) == [a, a] and until_end([a], ends) == [a]
+
+
+def test_template_check_counts_the_prompts_written_alike() -> None:
+    from chat_vpa.e1_common import chat_ids
+    from chat_vpa.e2_qat_stage0 import _tiny_tokenizer
+
+    tokenizer = _tiny_tokenizer()
+    rows = [{"sets": ["b", "office"], "prompt": p, "ids": chat_ids(tokenizer, p)} for p in ("abc", "hello there")]
+    rows.append({"sets": ["b", "dev"], "prompt": "x", "ids": [1]})
+    assert template_check(rows, tokenizer) == {"prompts": 2, "identical": 2}
+    rows[1]["ids"] = rows[1]["ids"][1:]                         # written another way: one token less
+    assert template_check(rows, tokenizer) == {"prompts": 2, "identical": 1}
 
 
 def test_sealed_rows_leave_out_and_sample_by_seed() -> None:
@@ -621,15 +920,24 @@ def _fake_stage2(run: Path, stage1: Path, b_speed: dict = B_SPEED) -> None:
         "bytes": 100}))
     (target / "merged" / "merge.json").write_text(json.dumps({"merged": 4, "relative_change_max": 0.01,
                                                               "relative_change_mean": 0.005}))
+    phrasing = {"prompts": 2, "house": 0.5, "content": 1.0}
     (run / "format.json").write_text(json.dumps({"holds": True, "f1": {"custom": 0.9, "stock": 0.0, "holds": True,
-                                                                       "min": 0.5},
+                                                                       "min": 0.5, "rule": "content",
+                                                                       "house": {"custom": 0.5, "stock": 0.0}},
                                                  "f2": {"loops": {"custom": 0.0, "stock": 0.0, "holds": True},
                                                         "korean": {"custom": 1.0, "stock": 1.0, "holds": True},
                                                         "holds": True, "margin": 0.1},
                                                  "identical_to_stock": {"prompts": 4, "identical": 0},
-                                                 "sides": {s: {"office_trained_phrasing": 1.0,
-                                                               "office_held_out_phrasing": 0.8, "stops": 1.0,
-                                                               "mean_length": 100} for s in ("stock", "custom")}}))
+                                                 "survival": {"overall": survival_summary({
+                                                     "weights": 10, "ww": 4.0, "dd": 1.0, "md": 0.5, "mm": 1.0,
+                                                     "qd": 0.25, "qq": 4.0, "changed": 5, "blocks": 4,
+                                                     "blocks_changed": 1, "codes": 96, "codes_changed": 2}),
+                                                              "metadata": True, "metadata_differ": []},
+                                                 "sides": {s: {"office_trained_phrasing": phrasing,
+                                                               "office_held_out_phrasing": phrasing,
+                                                               "office_by_kind": {"meeting": phrasing},
+                                                               "stops": 1.0, "mean_length": 100}
+                                                           for s in ("stock", "custom")}}))
     walks = [{"id": pid, "e1": {}, "walk": {str(g): [50, 50] for g in range(1, 5)}} for pid, _ in B_PROMPTS]
     older = [{"id": pid, "e1": {}, "walk": {str(g): [50, 40] for g in range(1, 5)}} for pid, _ in B_PROMPTS]
     (run / "count.json").write_text(json.dumps({"counts": {
@@ -663,7 +971,8 @@ def test_readings_of_a_run_set_by_hand(tmp_path: Path) -> None:
     assert set(a["drafters"]["seq"]["by_g"]["2"]["by_subset"]) == {"no_robots", "kite", "komt"}
     assert result["verdict"]["arm_b"].startswith("go") and "pays over plain decoding (SA1)" in result["verdict"]["arm_a"]
     text = render(result, run)
-    for line in ("**Arm B (the custom target):** go", "- B0 (the custom file)", "- F1 (the house format)",
+    for line in ("**Arm B (the custom target):** go", "- B0 (the custom file)", "- F1 (D29: the office tasks' content)",
+                 "the bfloat16 merge carries 0.500 of it (cosine 0.500", "the Q4_0 file against the stock file 0.250",
                  "- B2 (it beats Google's QAT assistant there)", "- SA4 (described", "| seq2 | 2 |", "## Cells"):
         assert line in text
 
@@ -813,9 +1122,19 @@ def test_dry_run_end_to_end(tmp_path: Path) -> None:
     assert e2_qat_target.main(["quantize", "--merged", str(run / "target" / "merged"), "--like",
                                models["targets"]["qat"], "--llama", str(llama), "--out", str(custom),
                                "--threads", "2"]) == 0
+    assert e2_qat_target.main(["survival", "--base", str(base), "--run", str(run / "target" / "sft"), "--custom",
+                               str(custom), "--stock", models["targets"]["qat"], "--out",
+                               str(run / "target" / "survival.json")]) == 0
+    survived = json.loads((run / "target" / "survival.json").read_text())
+    adapted = torch.load(run / "target" / "sft" / "adapter.pt", map_location="cpu", weights_only=False)["layers"]
+    assert survived["matrices"] + len(survived["skipped"]) == len(adapted) and survived["matrices"] > 0
+    overall = survived["overall"]
+    assert 0.0 <= overall["q4_0"]["blocks_changed"] <= 1.0 and math.isfinite(overall["merge"]["projection"])
     cell = ["--backend", backend, "--threads", "2", "--context", "2048", "--n-predict", "16"]
     assert e2_qat_stage2.main(["cells", "--run", str(run), *s2, "--plan", "f", *cell]) == 0
     assert e2_qat_stage2.main(["fmt", "--run", str(run), "--stage0", str(stage0), "--no-gate"]) == 0
+    fm = json.loads((run / "format.json").read_text())
+    assert fm["template"] == {"prompts": 7, "identical": 7} and fm["survival"]["overall"] == overall
     assert e2_qat_rollouts.main(["write", "--prompts", str(run / "prompts" / "rollouts"), "--out",
                                  str(run / "rollouts"), "--target", str(custom), *roll, "--min-train", "8"]) == 0
     assert e2_qat_train.main([*seq, "--rollouts", str(run / "rollouts"), "--run", str(run / "train" / "seq2"),

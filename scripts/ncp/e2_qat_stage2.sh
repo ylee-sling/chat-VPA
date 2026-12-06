@@ -27,7 +27,8 @@
 #   sft       the SFT data (office tasks and Stage 1's replayed rollouts), a timing run, the SFT for SFT_HOURS
 #   merge     the adapter merged into a copy of the base checkpoint
 #   quantize  the merged checkpoint converted and quantised at the stock file's types; B0 (a failure ends Arm B)
-#   fmt       plain decoding of the stock and the custom file, then F (a failure ends Arm B before its rollouts)
+#   fmt       how much of the fine-tune reaches the custom file (described), plain decoding of the stock and the
+#             custom file, then F (a failure ends Arm B before its rollouts)
 #   rollouts  the custom file's own greedy rollouts for ROLLOUT_HOURS (fewer than MIN_TRAIN end Arm B)
 #   train     Stage 2's arm: Stage 1's seq continued on them, a timing run of TIMING_STEPS, then ARM_HOURS
 #   export    the arm to llama.cpp's F16 and T5 files, mirrored back, the trained forward pass checked against them
@@ -193,8 +194,16 @@ cells() {
   "$PY" "${STAGE2[@]}" cells --run "$RUN" --stage0 "$STAGE0" --stage1 "$STAGE1" --plan "$plan" --backend "$BACKEND" "$@"
 }
 
-# fmt [cell options...]: plan f, then F; status 3 if F does not hold.
+# fmt [cell options...]: how much of the fine-tune reaches the custom file (CPU; described: a failure is logged and F
+# goes on), plan f, then F; status 3 if F does not hold.
 fmt() {
+  if [[ ! -f "$RUN/target/survival.json" ]]; then
+    local base stock
+    base="$("$PY" "${STAGE2[@]}" base --stage0 "$STAGE0")" || return $?
+    stock="$("$PY" -c "import json; print(json.load(open('$STAGE0/models.json'))['targets']['qat'])")" || return $?
+    "$PY" "${TARGET[@]}" survival --base "$base" --run "$RUN/target/sft" --custom "$CUSTOM" --stock "$stock" \
+      --out "$RUN/target/survival.json" || log "survival: failed (described only; F goes on)"
+  fi
   cells f "$@" || return $?
   "$PY" "${STAGE2[@]}" fmt --run "$RUN" --stage0 "$STAGE0" ${FMT_EXTRA[@]+"${FMT_EXTRA[@]}"}
 }
@@ -377,6 +386,8 @@ problems += [] if training.get("export_exact") else ["seq2: the export is not ex
 problems += [] if training.get("start_exact") else ["seq2: step 0 is not Stage 1's export"]
 problems += [f"count {k}: {v['not_run']}" for k, v in result["counts"].items() if "not_run" in v]
 problems += [] if result["format"].get("holds") is not None else ["F was not read"]
+problems += [] if (result["format"].get("survival") or {}).get("overall") else ["F: no survival summary"]
+problems += [] if "identical" in (result["format"].get("template") or {}) else ["F: no template check"]
 bundle = json.loads((run / "bundle" / "manifest.json").read_text())
 problems += [f"bundle: {name} missing" for name in bundle["missing"]]
 problems += [f"a stand-in under the real assets: {p}" for p in find_standins(Path(sys.argv[2]))]
