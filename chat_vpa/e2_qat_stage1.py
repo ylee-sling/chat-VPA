@@ -146,6 +146,12 @@ def data(args: argparse.Namespace) -> dict[str, Any]:
 
 def export(args: argparse.Namespace) -> dict[str, Any]:
     """An arm's final directory as llama.cpp's F16 and T5 files, their mirror and the export's check."""
+    return export_arm(Path(args.run), args.arm, Path(args.llama))
+
+
+def export_arm(run: Path, arm: str, llama: Path) -> dict[str, Any]:
+    """``RUN/train/<arm>/final`` as ``RUN/export/<arm>/<arm>-F16.gguf`` and ``-T5.gguf``, mirrored back and checked
+    (the module docstring's export; Stage 2's arm uses it too)."""
     import torch
     from transformers import Gemma4AssistantForCausalLM
 
@@ -154,16 +160,14 @@ def export(args: argparse.Namespace) -> dict[str, Any]:
     from chat_vpa.e2_qat_stage0 import _convert, _quantize
     from chat_vpa.e2_qat_train import quantisation_aware, start_check
 
-    run = Path(args.run)
-    final = run / "train" / args.arm / "final"
+    final = run / "train" / arm / "final"
     if not (final / "training.json").exists():
         raise SystemExit(f"{final} is not a finished run's final directory")
-    llama = Path(args.llama)
     converter = llama / "src" / "convert_hf_to_gguf.py"
     quantize_dir = Path(json.loads((llama / "backend.json").read_text())["cpu"]["dir"])
-    out = run / "export" / args.arm
+    out = run / "export" / arm
     out.mkdir(parents=True, exist_ok=True)
-    f16, t5 = out / f"{args.arm}-F16.gguf", out / f"{args.arm}-T5.gguf"
+    f16, t5 = out / f"{arm}-F16.gguf", out / f"{arm}-T5.gguf"
     log = out / "conversions.log"
     _convert(converter, final, "f16", f16, log)
     _quantize(quantize_dir, f16, t5, "F16", log, extra=["--token-embedding-type", "q4_0"])
@@ -174,16 +178,16 @@ def export(args: argparse.Namespace) -> dict[str, Any]:
     quantisation_aware(trained, types)
     reference = Gemma4AssistantForCausalLM.from_pretrained(str(mirrored), dtype=torch.float32).eval()
     check = start_check(trained, reference)
-    result = {"arm": args.arm, "final": str(final), "f16": str(f16), "t5": str(t5), "mirror": str(mirrored),
+    result = {"arm": arm, "final": str(final), "f16": str(f16), "t5": str(t5), "mirror": str(mirrored),
               "check": check, "types_match": types == report["engine_types"],
               "t5_inventory": {k: v for k, v in inventory(t5).items() if k != "tensors"},
               "sha256": {f16.name: file_sha256(f16), t5.name: file_sha256(t5)},
               "realiser": str(final / "realiser.pt") if (final / "realiser.pt").exists() else None}
     _write_json(out / "export.json", result)
-    print(f"{args.arm}: {t5.name} ({t5.stat().st_size / 2**20:.0f} MiB); the trained T5 forward pass is "
+    print(f"{arm}: {t5.name} ({t5.stat().st_size / 2**20:.0f} MiB); the trained T5 forward pass is "
           f"{'exactly' if check['exact'] else 'NOT'} the exported file ({check['compared']} weights)", flush=True)
     if not check["exact"] or not result["types_match"]:
-        raise SystemExit(f"the export of {args.arm} is not what was trained: {check['differ'][:5]}")
+        raise SystemExit(f"the export of {arm} is not what was trained: {check['differ'][:5]}")
     return result
 
 

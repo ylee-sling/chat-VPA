@@ -205,7 +205,8 @@ def write(args: argparse.Namespace) -> int:
     longest = slot - args.n_predict - 1
     if longest < 16:
         raise SystemExit(f"a slot of {slot} tokens leaves no room for a prompt beside {args.n_predict} new tokens")
-    settings = {"target": model_info["targets"]["qat"], "n_predict": args.n_predict, "parallel": args.parallel,
+    target = str(args.target or model_info["targets"]["qat"])
+    settings = {"target": target, "n_predict": args.n_predict, "parallel": args.parallel,
                 "context": args.context, "slot_context": slot, "chunk": args.chunk, "hours": args.hours,
                 "device": args.device, "build": side.get("version"), "backend": side.get("backend")}
     previous = out / "writer.json"
@@ -222,7 +223,7 @@ def write(args: argparse.Namespace) -> int:
     write_json(previous, {"what": "E2 Track 2, Stage 1's rollouts (docs/e2_qat.md, Section 5.2), measured", **settings,
                           "prompts": str(args.prompts), "stage0_models": str(args.models),
                           "host": socket.gethostname(), "started": time.strftime("%Y-%m-%d %H:%M:%S %Z")})
-    config = ServerConfig(binary_dir=side["dir"], target=model_info["targets"]["qat"], gpu=bool(side.get("gpu")),
+    config = ServerConfig(binary_dir=side["dir"], target=target, gpu=bool(side.get("gpu")),
                           threads=args.threads if not side.get("gpu") else None, context=args.context,
                           parallel=args.parallel, log_level=args.log_level,
                           env=tuple(sorted((side.get("env") or {}).items())))
@@ -340,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
     w = sub.add_parser("write")
     w.add_argument("--prompts", type=Path, required=True, help="e2_qat_data's directory (train.jsonl, heldout.jsonl)")
     w.add_argument("--models", type=Path, required=True, help="Stage 0's models.json")
+    w.add_argument("--target", type=Path, default=None, help="the target's GGUF file (default: models.json's QAT "
+                                                             "Q4_0 file)")
     w.add_argument("--backend", type=Path, required=True, help="runs/assets/llama.cpp/backend.json")
     w.add_argument("--device", choices=("gpu", "cpu"), default="gpu")
     w.add_argument("--out", type=Path, required=True)

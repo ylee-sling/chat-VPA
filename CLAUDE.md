@@ -104,13 +104,22 @@ the CPU (best ratio 1.728: 0.868x); **K0-3 does not hold** on either device (no 
 token-identical to the plain run, whose reverse-order repeat matched 64 of 64), so every speed-up of the track is
 labelled not lossless; K0-4 holds (the mirror over the engine 1.005 for both T5 drafters at G = 4, 0.996 to 1.039
 over every G and input mode); **Q3 is big** (the float assistant keeps 0.760 of the matched one's accepted drafts per
-cycle at G = 4; English 0.800, Korean 0.729). Stage 1 is registered (Section 5; its readings U1 to U5 drafted for the
-author's confirmation), built and dry-run in the sandbox, and has not run on the server: Google's **float** assistant
-(the author's choice) trained on the engine's own bilingual rollouts (2.5 h, stop below 6,000) against the bfloat16
-mirror at T5's fake quantisation (start and export checked bit for bit), as a sequential arm (A2, 4 depths) and a
-one-pass arm (A3-0, 4 slots, `add`), 3 h each, then the cells against plain decoding, the float assistant's T5 file
-and Google's QAT assistant, the counts on the mirror and T4's one-pass gate: `bash scripts/ncp/e2_qat_stage1.sh dry`,
-then the script alone, then `show`. `e0` and `e2-dflash` (`fc8303a`) are not touched from this branch.**
+cycle at G = 4; English 0.800, Korean 0.729). Stage 1 ran on the server (`0f0e825`) and is read (`docs/e2_qat.md`,
+5.10; U1 to U5 confirmed as written by the author on 6 December 2026): Google's **float** assistant trained for 2.6 h
+on the engine's own 9,273 bilingual rollouts against the bfloat16 mirror at T5's fake quantisation (start and export
+exact) as a sequential arm raises its accepted drafts per step by 1.242x [1.186, 1.297] (U1) and recovers 0.766 of
+Q3's gap (Korean 0.917; U2), but does not match Google's QAT assistant (0.944) and decodes 1.365x plain on the L4
+against Google's 1.403x (both at G = 2, *measured*); its export matches the mirror (1.006). **Go for Stage 2; T4 is not
+met** (the one-pass arm's prediction over the sequential arm's measurement 0.938 on the L4, 0.967 on the CPU), and the
+author **closed the one-pass patch (T4, T9)**. Stage 2 is registered (Section 6, 6 December 2026), built and dry-run
+in the sandbox, and has not run on the server: **Arm B**, a custom target (Google's QAT float checkpoint after a LoRA
+SFT on generated Korean office tasks in house formats and replayed rollouts, 1 h, merged, Q4_0 at the stock file's
+types; B0), its format gate F, its rollouts (1.5 h, stop below 3,000), Stage 1's sequential arm continued on them
+(`seq2`, 2.5 h, step 0 Stage 1's export bit for bit) and exported, the L4's cells against plain decoding, Google's
+QAT assistant and the float assistant (B1 to B4); **Arm A**, Stage 1's arm once on the sealed sets (No Robots, KITE,
+KoMT-Bench; SA1 to SA4); the bundle for the author's MacBook (Metal) and GPU PCs (P1); no CPU cells; about 8.5 h
+(*predicted*): `bash scripts/ncp/e2_qat_stage2.sh dry`, then the script alone (tmux `e2-qat2`), then `show`. `e0` and
+`e2-dflash` (`fc8303a`) are not touched from this branch.**
 E1 leaves the preprint's protocol by the author's decision of 25 November 2026: drafting that the frozen
 `google/gemma-4-E2B-it` verifies exactly, measured against Google's own drafter for it; for E1, `docs/e1.md` holds
 where it and the preprint disagree. The code on `main` is text-VPA's verified Stage 0 code (`docs/provenance.md`).
@@ -182,11 +191,16 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_qat_stage0.py` | | Stage 0 (`docs/e2_qat.md`, Section 4): the plan of 35 cells, `models` (the Hub's ids and commits, downloads, sha256 against the Hub, conversions), `prompts` (32 IFEval and 32 IFEval-Ko), `run`, `mirror` (`count_mirror`, with `realiser` a one-pass arm's slots; `engine_walk`: the server's accounting; `llama_visibility`: its sliding window), `read` (K0-1 to K0-4, Q3), `show`, `build_tiny` (the dry run's stand-ins) |
 | `scripts/ncp/e2_qat_stage0.sh` | | Stage 0 in tmux (session e2-qat): `setup` (llama.cpp `b13002` under `runs/assets/llama.cpp`: the source, the CPU build, a CUDA build from the source for sm_89 if nvcc is found, else the release's Vulkan build, and a stop without either; gguf-py into the `.venv` with `--no-deps`, by pip or uv), `models`, `prompts`, `gpu`, `cpu`, `mirror`, `read`; `show`; `dry` (setup, then the pipeline on stand-ins: the L4's cells on the GPU build, the CPU's on the CPU build) |
 | `chat_vpa/e2_qat_data.py` | | Stage 1's mix (`docs/e2_qat.md`, 5.2): the five sources' readers (kullm-v2 without its Dolly rows), each source in a seeded order of its own (`load_source`), E2's deficit interleave (every prefix holds the shares), the directives (Korean ones as escapes), IFEval and IFEval-Ko left out; `prompts` writes `heldout.jsonl`, `train.jsonl`, `manifest.json` (`--data`: `data.json`'s files) |
-| `chat_vpa/e2_qat_rollouts.py` | | Stage 1's rollouts (5.2): `llama-server` with many slots (`ServerConfig.parallel`, `Server.generate`), the held-out prompts first, workers taking the mix in order, prompts tokenized under a lock, a time budget over every run of the writer, chunks in E1's format written as rollouts finish (resumable), too long and failed requests recorded, the gate at 6,000 (exit status 3) |
-| `chat_vpa/e2_qat_train.py` | | Stage 1's arms (5.3): T5's fake quantisation (`quantisation_aware`: float16 weights, the tied output layer's Q4_0 of float16 by parametrization; `t5_arithmetic`: float16 inputs, Q8_0 into the output products, llama.cpp's window), `start_check` (step 0 is T5's file bit for bit), `GuardedTrainer` (E1's loop with a time guard), `horizon` from a timing run; `seq` = A2 at 4 depths, `onepass` = A3-0 at 4 slots, both from the float assistant |
-| `chat_vpa/e2_qat_stage1.py` | | Stage 1 (5.4, 5.5): `data` (the five sources at the Hub's commits, hashed), `export` (an arm to F16 and T5 files, its mirror, the export check), `cells` (23: plain, Google's two assistants and the sequential arm on the L4, plain, Google's QAT assistant and the arm on the CPU), `count` (four drafters on the mirror; the one-pass arm through its realiser), `read` (U1 to U5, the verdict), `show`, `tiny-sources` |
+| `chat_vpa/e2_qat_rollouts.py` | | Stage 1's rollouts (5.2): `llama-server` with many slots (`ServerConfig.parallel`, `Server.generate`), the held-out prompts first, workers taking the mix in order, prompts tokenized under a lock, a time budget over every run of the writer, chunks in E1's format written as rollouts finish (resumable), too long and failed requests recorded, the gate at 6,000 (exit status 3); `--target` another file (Stage 2's custom target) |
+| `chat_vpa/e2_qat_train.py` | | Stage 1's arms (5.3): T5's fake quantisation (`quantisation_aware`: float16 weights, the tied output layer's Q4_0 of float16 by parametrization; `t5_arithmetic`: float16 inputs, Q8_0 into the output products, llama.cpp's window), `start_check` (step 0 is T5's file bit for bit), `GuardedTrainer` (E1's loop with a time guard), `horizon` from a timing run; `seq` = A2 at 4 depths, `onepass` = A3-0 at 4 slots, both from the float assistant; Stage 2's `--init` (a drafter to continue), `--init-mirror` (the mirror of its export, which step 0 must equal) and `--target-gguf` (another target's mirror) |
+| `chat_vpa/e2_qat_stage1.py` | | Stage 1 (5.4, 5.5): `data` (the five sources at the Hub's commits, hashed), `export` (an arm to F16 and T5 files, its mirror, the export check), `cells` (23: plain, Google's two assistants and the sequential arm on the L4, plain, Google's QAT assistant and the arm on the CPU), `count` (four drafters on the mirror; the one-pass arm through its realiser), `read` (U1 to U5, the verdict), `show`, `tiny-sources`; `export_arm` (any arm's directory: Stage 2's `seq2`) |
 | `scripts/ncp/e2_qat_stage1.sh` | | Stage 1 in tmux (session e2-qat1): check, data, prompts, rollouts, seq, onepass (each a timing run, then the run), export, gpu, cpu, count, read; `show`; `dry` (the CPU only: the whole pipeline on Stage 0's stand-ins and five tiny sources) |
-| `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run), Stage 2 as a sketch, the decision record |
+| `chat_vpa/e2_qat_office.py` | | Stage 2's office tasks (`docs/e2_qat.md`, 6.2): seven kinds (minutes, email and incident JSON, expense reports, rule questions, masking of personal data, checklists) rendered from seeded records with gold responses in house formats, a held-out phrasing, Korean particles, exact scores (`score`, `score_many`); its Korean as escapes |
+| `chat_vpa/e2_qat_target.py` | | Stage 2's custom target (6.2): `data` (office tasks and Stage 1's replayed rollouts), `train` (LoRA on the text model's projections, the soft-capped loss in chunks, micro-batches with the batch's gradient, a timing run, a horizon and a guard; `adapter.pt`), `merge` (into a copy of the base's safetensors), `quantize` (the converter at the checkpoint's precision, `llama-quantize` Q4_0 at the stock file's types, B0's checks) |
+| `chat_vpa/e2_qat_stage2.py` | | Stage 2 (6.4 to 6.7): `base`, `prompts` (Arm B's 128 and the rollouts'), `cells` (plans `f`, `b`, `a`), `fmt` (F1, F2; exit status 3), `export`, `count` (the custom mirror), `sources` and `sealed` (the sealed sets, written once by Arm A's part), `read` (B0, F, B1 to B4, SA1 to SA4), `bundle` (P1), `show`, the sealed stand-ins |
+| `chat_vpa/e2_qat_bench.py` | | P1's benchmark (6.7): one file, the standard library only, copied into the bundle: `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity; macOS (Metal), Linux and Windows (CUDA, Vulkan) |
+| `scripts/ncp/e2_qat_stage2.sh` | | Stage 2 in tmux (session e2-qat2): check, prompts, sft, merge, quantize, fmt, rollouts, train, export, bcells, count, sealed, read, bundle; a gate (exit status 3) or a failure of an Arm B part ends Arm B and lets Arm A, the reading and the bundle run; `show`; `dry` (the CPU only, on Stage 1's dry run) |
+| `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run) and reading (5.10), Stage 2's registration (6: the custom target, its drafter, the cells and counts, the sealed sets, B0, F, B1 to B4, SA1 to SA4, the bundle, the dry run), the decision record (8) |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
 
@@ -258,7 +272,8 @@ ruff check .                            # must pass
 
 - E2 Track 2's tests that need llama.cpp (the converter, the CPU build) run only where its setup has placed it
   (`runs/assets/llama.cpp`, or the directory `E2_QAT_LLAMA` names) and are skipped elsewhere; there the dry runs
-  end to end (`tests/test_e2_qat_stage0.py`, `tests/test_e2_qat_stage1.py`) add about a minute each.
+  end to end (`tests/test_e2_qat_stage0.py`, `tests/test_e2_qat_stage1.py`, `tests/test_e2_qat_stage2.py`) add about a
+  minute and a half each.
 - Every test compares against a reference computed independently (explicit loops, float64 where possible, or
   transformers' own Gemma 4), never with the function under test. Fixed seeds; values, not only shapes; CPU.
   float32 against float64: `rtol=1e-5, atol=1e-6` unless a stated numerical reason requires more. Monte Carlo
@@ -524,4 +539,19 @@ C9).
   less 4 held-out evaluations, at most 4 epochs, a guard at 1.15 times the budget.
 - **U4's one-pass prediction** uses the sequential arm's own measured cycle and call costs on each device and the
   one-pass arm's count on the mirror; on the CPU it is optimistic (a call over G slots computes G rows of the
-  full-vocabulary output product).
+  full-vocabulary output product). It did not reach 1.05 on either device, and the author closed the one-pass patch
+  on 6 December 2026: nothing under `scripts/ncp/` patches llama.cpp.
+- **Stage 2's custom target** (`docs/e2_qat.md`, 6.2, D15 to D18): generated office tasks (no Hub dataset), the SFT from
+  Google's QAT float checkpoint (whose Q4_0 is the stock file) with LoRA in float32 on a frozen bfloat16 base, merged in
+  float32 and stored in the checkpoint's dtype, converted at that dtype and quantised with every non-Q4_0 tensor at the
+  stock file's type; B0 requires the stock file's types and shapes and 1.0000 of the Q4_0 blocks those of the merged
+  checkpoint. The target is not trained quantisation-aware: F and every cell read the Q4_0 file.
+- **A gate of Stage 2 ends Arm B, never the script** (D22, D24): B0, F and the rollouts' minimum exit with status 3;
+  a failure of an Arm B part ends Arm B too (logged; a later run resumes); Arm A, the reading and the bundle always
+  run. Inside a part every command returns its failure explicitly (bash ignores `set -e` in a function called as
+  `part || ...`).
+- **Stage 2's arm continues Stage 1's** (D21): `--init` Stage 1's `train/seq/final`, step 0 checked against the mirror
+  of Stage 1's own export bit for bit; the target is the custom file's mirror (`--target-gguf`).
+- **The sealed sets are opened once** (D24): `sealed.jsonl` is written by the part that runs Arm A's cells, after Arm
+  B, and never rewritten; a sealed prompt that is a training or development prompt (normalised), or a KITE row whose
+  IFEval key is a development prompt's, is left out and counted.

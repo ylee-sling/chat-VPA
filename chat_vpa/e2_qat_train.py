@@ -45,6 +45,11 @@ the run reads it (``--timing-from``) and takes steps = (``--hours`` x 3600 x 0.9
 step, at most ``--max-epochs`` passes over the rollouts (``horizon.json``). A guard ends the run at ``--hours`` x
 1.15 hours (the learning rate not yet at zero), evaluates and saves; ``training.json`` says so. The final
 checkpoint is the one exported and measured (agreement 3).
+
+**Stage 2** (Section 6.3) continues Stage 1's sequential arm on its custom target: ``--target-gguf`` names the
+target's Q4_0 file (its mirror replaces Google's), ``--init`` the drafter to start from (Stage 1's ``train/seq/final``)
+and ``--init-mirror`` the mirror of that drafter's exported T5 file, which step 0 must equal bit for bit, as it must
+equal Google's T5 file of the float assistant in Stage 1. Everything else is Stage 1's.
 """
 
 from __future__ import annotations
@@ -202,19 +207,20 @@ def arm_config(arm: str, steps: int, overrides: Mapping[str, Any] | None = None)
     return TrainConfig.from_dict(base)
 
 
-def horizon(timing: Mapping[str, Any], hours: float, examples: int, batch: int, max_epochs: float) -> dict[str, Any]:
-    """The run's steps from a timing run (module docstring)."""
+def horizon(timing: Mapping[str, Any], hours: float, examples: int, batch: int, max_epochs: float,
+            evaluations: int = EVALUATIONS) -> dict[str, Any]:
+    """The run's steps from a timing run (module docstring): ``evaluations`` held-out evaluations are set aside."""
     if not timing.get("seconds_per_step"):
         raise SystemExit("the timing run measured no step")
     per_step = float(timing["seconds_per_step"])
     evaluation = float(timing.get("evaluation_seconds") or 0.0)
-    budget = hours * 3600.0 * STEP_SHARE - EVALUATIONS * evaluation
+    budget = hours * 3600.0 * STEP_SHARE - evaluations * evaluation
     by_time = max(1, math.floor(budget / per_step))
     by_epochs = max(1, math.ceil(max_epochs * examples / batch))
     steps = min(by_time, by_epochs)
     return {"seconds_per_step": per_step, "evaluation_seconds": evaluation, "hours": hours, "steps_by_time": by_time,
             "steps_by_epochs": by_epochs, "steps": steps, "epochs": steps * batch / max(1, examples),
-            "predicted_hours": (steps * per_step + EVALUATIONS * evaluation) / 3600.0}
+            "predicted_hours": (steps * per_step + evaluations * evaluation) / 3600.0}
 
 
 class GuardedTrainer(DrafterTrainer):
@@ -263,11 +269,18 @@ class GuardedTrainer(DrafterTrainer):
                 return
 
 
-def _types(stage0: Path, start: Path) -> tuple[dict[str, str], Path, Path]:
-    """T5's types of the float assistant's matrices, from Google's T5 file of it (Stage 0's), and its mirror
-    (written to ``start`` once)."""
+def _types(stage0: Path, start: Path, init: Path | None = None, init_mirror: Path | None = None
+           ) -> tuple[dict[str, str], Path, Path]:
+    """T5's types of the drafter's matrices, the directory it starts from and the T5 mirror its step 0 must equal:
+    by default Google's float assistant and the mirror of Google's T5 file of it (Stage 0's, written to ``start``
+    once); with ``init``, that drafter (Stage 2 starts from Stage 1's sequential arm) and ``init_mirror``, the mirror
+    of its own T5 export."""
     from chat_vpa.e2_qat_gguf import mirror_drafter
 
+    if init is not None:
+        if init_mirror is None or not (init_mirror / "mirror.json").exists():
+            raise SystemExit("--init needs --init-mirror: the mirror of the starting drafter's T5 file")
+        return json.loads((init_mirror / "mirror.json").read_text())["engine_types"], Path(init), init_mirror
     models = json.loads((stage0 / "models.json").read_text())
     entry = models["drafters"]["float-t5"]
     if not (start / "mirror.json").exists():
@@ -284,6 +297,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--start", type=Path, default=None, help="where the float assistant's T5 mirror is written "
                                                             "(default RUN/start)")
+    p.add_argument("--init", type=Path, default=None, help="the drafter to start from (default: Google's float "
+                                                           "assistant)")
+    p.add_argument("--init-mirror", type=Path, default=None, help="the mirror of --init's T5 file (its step 0)")
+    p.add_argument("--target-gguf", type=Path, default=None, help="the deployed target (default: Stage 0's QAT "
+                                                                 "Q4_0 file)")
     p.add_argument("--hours", type=float, default=3.0)
     p.add_argument("--max-epochs", type=float, default=4.0)
     p.add_argument("--timing", type=int, default=None, help="the timing run: this many steps, then timing.json")
@@ -331,12 +349,13 @@ def main(argv: list[str] | None = None) -> int:
     payload = load_checkpoint(run / "last.pt", map_location="cpu") if (run / "last.pt").exists() else None
     if payload is not None and TrainConfig.from_dict(payload["config"]) != cfg:
         raise SystemExit(f"{run} holds a run with another configuration: {payload['config']} against {cfg}")
-    types, source, mirrored_dir = _types(args.stage0, args.start or run / "start")
+    types, source, mirrored_dir = _types(args.stage0, args.start or run / "start", args.init, args.init_mirror)
     models = json.loads((args.stage0 / "models.json").read_text())
+    target_file = str(args.target_gguf or models["targets"]["qat"])
     target, tokenizer = load_target(models["hf_target"], args.target_dtype, torch.device("cpu"))
     for parameter in target.parameters():
         parameter.requires_grad_(False)
-    mirror = mirror_weights(target, models["targets"]["qat"])
+    mirror = mirror_weights(target, target_file)
     target = target.to(device)
     drafter = Gemma4AssistantForCausalLM.from_pretrained(str(source), dtype=torch.float32).to(device)
     parametrized = quantisation_aware(drafter, types)
@@ -344,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     check = start_check(drafter, reference)
     del reference
     if payload is None and not check["exact"]:
-        raise SystemExit(f"step 0 is not T5's file of the float assistant: {check['differ'][:5]}")
+        raise SystemExit(f"step 0 is not the T5 file of the drafter it starts from: {check['differ'][:5]}")
     module = build_module(cfg, target, tokenizer, drafter, source, device)
     stream = EpochStream(records, cfg.seed, payload["stream"] if payload else None)
     logger = MetricLogger(run, enabled=True)
@@ -353,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     deadline = None if args.timing is not None else started + args.hours * GUARD * 3600.0
     trainer = GuardedTrainer(cfg, target, module, drafter, stream, pad_id, run, device, held_out, logger,
                              deadline=deadline)
-    environment_note = f"{args.target_dtype} mirror of Google's Q4_0 file, fp32 drafter at T5 (fake quantisation)"
+    environment_note = (f"{args.target_dtype} mirror of {Path(target_file).name}, fp32 drafter at T5 (fake "
+                        "quantisation)")
     if payload is not None:
         trainer.restore(payload)
         print(f"resumed {run} at step {trainer.step}", flush=True)
@@ -361,7 +381,8 @@ def main(argv: list[str] | None = None) -> int:
         trained = sum(p.numel() for p in trainer.parameters)
         with open(run / "config.json", "w", encoding="utf-8") as handle:
             json.dump({"config": cfg.to_dict(), "arm": args.arm, "plan": plan, "stage0": str(args.stage0),
-                       "target": models["targets"]["qat"], "assistant": str(source), "types": types,
+                       "target": target_file, "assistant": str(source), "start_mirror": str(mirrored_dir),
+                       "types": types,
                        "parametrized": parametrized, "start_check": check,
                        "mirror": {k: v for k, v in mirror.items() if k != "mapped"},
                        "rollouts": str(args.rollouts), "rollouts_used": len(records), "rollouts_dropped": dropped,
