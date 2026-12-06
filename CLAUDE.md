@@ -115,16 +115,17 @@ author **closed the one-pass patch (T4, T9)**. Stage 2 is registered (Section 6,
 server once (6.11): Arm B stopped at B0 on `per_layer_model_proj`, which `llama-quantize` never converts and so kept
 in BF16 where Google's file holds F16 (now cast in place: `retype_halves`, D26; every Q4_0 block and every shape
 matched), and Arm A ran on the dry run's stand-ins of KITE and KoMT-Bench, which the first dry run had written into
-the real `runs/assets` (void; fixed, D27; Arm A runs again on the real sets after Arm B, D28, a deviation). The second
-run (on `95727ae`) is read in part (6.12, 6.13): **Arm A is final** (Stage 1's arm at G = 2 on 336 sealed prompts 1.478x
-over plain decoding, 0.991 of Google's QAT assistant's rate and 0.981 of its accepted drafts, 1.175 of the float
-assistant's accepted drafts: SA1 and SA3 hold, SA2 matches without beating; *measured*; not run again, `cells/a` and
-`prompts/sealed.*` untouched); **Arm B** passed B0 and F2 and stopped at F1 (0.016 of the office tasks in the house
-format, *measured*). The author amended F1 to the office tasks' content (D29, after reading the responses: a
-deviation). The registered rule had scored the pasted incident response 1 (the one success), and the three responses he
-quoted are trained phrasings outside the house format the SFT taught (0.002 nats per token in float), so the amended F1
-does not show the house format: it is read beside it with `template_check` and `survival` (how much of the LoRA update
-reaches the Q4_0 file). The resume re-reads F and finishes Arm B (about 6 h, *predicted*). The design:
+the real `runs/assets` (void; fixed, D27; Arm A runs again on the real sets after Arm B, D28, a deviation). Stage 2
+finished on the server (on `116f8a4`) and is read (6.12 to 6.14). **Arm A is final** (Stage 1's arm at G = 2 on 336
+sealed prompts 1.478x [1.459, 1.499] over plain decoding, 0.991 of Google's QAT assistant's rate and 0.981 of its
+accepted drafts, 1.175 of the float assistant's: SA1 and SA3 hold, SA2 matches without beating). **Arm B is go:** F
+held by the author's amendment of F1 (D29, made after reading the first responses: a deviation; the office tasks'
+content 0.672 against the stock file's 0.422), while the house format did not survive the quantisation (0.016; the Q4_0
+file keeps 0.402 of the LoRA update, `survival`); `seq2` at G = 4 decodes 1.666x [1.560, 1.787] plain decoding of the
+custom file (B1) and 1.031 [1.001, 1.064] of Google's QAT assistant's rate at its G = 3 (B2; 1.082 of its accepted
+drafts per step at G = 4), and its export matches the mirror (B3: 1.004). The gain lies in the office tasks (2.548x
+against Google's 2.038x); on the IFEval development prompts Google's assistant stays faster (*measured* on the L4; not
+lossless). The bundle for P1 is complete; next: P1 on the author's machines. The design:
 **Arm B**, a custom target (Google's QAT float checkpoint after a LoRA
 SFT on generated Korean office tasks in house formats and replayed rollouts, 1 h, merged, Q4_0 at the stock file's
 types; B0), its format gate F, its rollouts (1.5 h, stop below 3,000), Stage 1's sequential arm continued on them
@@ -213,7 +214,7 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_qat_stage2.py` | | Stage 2 (6.4 to 6.7): `base`, `prompts` (Arm B's 128 and the rollouts'), `cells` (plans `f`, `b`, `a`), `fmt` (F1 by D29's content rule with the house rule beside it for both files, F2; each response cut at its first end token, `end_ids`; `template_check`; the survival summary; exit status 3), `export`, `count` (the custom mirror), `sources` and `sealed` (the sealed sets, written once by Arm A's part), `read` (B0, F, B1 to B4, SA1 to SA4; Arm A void on stand-in sources), `bundle` (P1), `show`, the sealed stand-ins and `standins` (found and removed by their exact content) |
 | `chat_vpa/e2_qat_bench.py` | | P1's benchmark (6.7): one file, the standard library only, copied into the bundle: `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity; macOS (Metal), Linux and Windows (CUDA, Vulkan) |
 | `scripts/ncp/e2_qat_stage2.sh` | | Stage 2 in tmux (session e2-qat2): check, prompts, sft, merge, quantize, fmt (`survival` first, on the CPU, its failure logged), rollouts, train, export, bcells, count, sealed, read, bundle; a gate (exit status 3) or a failure of an Arm B part ends Arm B and lets Arm A, the reading and the bundle run; `show`; `dry` (the CPU only, on Stage 1's dry run, its sealed stand-ins under `DRY/assets`: `SEALED_ASSETS`) |
-| `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run) and reading (5.10), Stage 2's registration (6: the custom target, its drafter, the cells and counts, the sealed sets, B0, F, B1 to B4, SA1 to SA4, the bundle, the dry run), the decision record (8) |
+| `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run) and reading (5.10), Stage 2's registration (6: the custom target, its drafter, the cells and counts, the sealed sets, B0, F, B1 to B4, SA1 to SA4, the bundle, the dry run) and its runs and reading (6.11 to 6.14: Arm A final, Arm B go), the decision record (8) |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
 

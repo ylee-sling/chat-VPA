@@ -1,13 +1,14 @@
 # E2 Track 2: a one-pass parallel drafter with QAT on an open quantised runtime: pre-registration
 
-**Status, 6 December 2026, night: Stage 2 ran a second time on the server (on `95727ae`). Arm A is read and final
-(6.12): Stage 1's arm pays on the sealed sets (SA1: 1.478x at G = 2), matches Google's QAT assistant without beating it
-(SA2: 0.991 of its rate, 0.981 of its accepted drafts) and beats the float assistant (SA3: 1.175 of its accepted
-drafts); it is not run again. Arm B passed B0 and F2 and stopped at F1 (0.016 of the office tasks in the house format).
-The author amended F1 to the office tasks' content (D29, after reading the responses: a deviation); the house format
-is read beside it with diagnostics of where the SFT's format went (6.13), and the resume re-reads F and finishes Arm B.
-Before that: Stage 1 was read (5.10: go for Stage 2; the one-pass patch closed), and Stage 2's first run (6.11) stopped
-at B0 and ran Arm A on stand-ins (both fixed).** The author confirmed the decisions T1 to T9 (Section 2) at
+**Status, 7 December 2026: Stage 2 finished on the server and is read (6.14): Arm B is go.** On the custom target
+(Google's QAT checkpoint after a LoRA SFT on Korean office tasks, in Q4_0), `seq2`, Stage 1's arm continued on the
+target's own rollouts, decodes 1.666x [1.560, 1.787] plain decoding at G = 4 (B1) and 1.031 [1.001, 1.064] of Google's
+QAT assistant's rate at its best G (B2), its export matching the mirror (B3: 1.004); the gain lies in the office tasks
+(2.548x against Google's 2.038x), and on the IFEval development prompts Google's assistant stays faster. F held by the
+author's amendment (D29: the office tasks' content 0.672 against the stock file's 0.422), while the house format did
+not survive the quantisation (0.016; `survival`: the Q4_0 file keeps 0.402 of the LoRA update). Arm A is final (6.12:
+SA1 and SA3 hold, SA2 matches Google's QAT assistant without beating it). The bundle for P1 is complete. Not lossless
+(K0-3). Next: P1 on the author's machines.** The author confirmed the decisions T1 to T9 (Section 2) at
 10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
 quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and read four gates and the size of Q3
 by the rules of Section 4.3: K0-1, K0-2 (on the L4) and K0-4 hold, K0-3 does not (no drafted configuration is
@@ -826,10 +827,10 @@ brackets, accepted drafts per step (*measured*; not lossless, K0-3):
 | Google's QAT assistant | 1.492x (0.911) | 1.601x (1.062) | 1.455x (0.864) | 1.452x (0.852) |
 | Google's float assistant (T5) | 1.384x (0.760) | -- | -- | -- |
 
-- **SA1 holds:** Stage 1's arm pays on the sealed sets (1.478x; the interval's lower end above 1).
+- **SA1 holds:** Stage 1's arm pays on the sealed sets (1.478x [1.459, 1.499]).
 - **SA2: it matches Google's QAT assistant and does not beat it:** 0.991 of its rate, 0.981 of its accepted drafts per
   step (at least 0.95: matches).
-- **SA3 holds:** 1.175 of the float assistant's accepted drafts per step.
+- **SA3 holds:** 1.175 of the float assistant's accepted drafts per step (described: 1.068 of its rate).
 - **SA4 (described):** on KoMT-Bench the arm equals Google's QAT assistant (1.602x against 1.601x); on KITE and No Robots
   it is 1 to 2 hundredths behind. In development on the L4 (5.10) the arm decoded 1.365x against Google's 1.403x at G =
   2; on the sealed sets both run faster, and the gap is smaller (0.991 of Google's rate, against 0.973 in development:
@@ -903,7 +904,8 @@ the two files, and B1 to B4 answer Section 6's question only as far as the custo
 elsewhere (F2's described numbers, and the responses identical to the stock file's, which the reading prints). Expected
 before the re-reading, from the author's three responses and the stock model's ability at such tasks (an expectation,
 not a measurement): the custom file's content share passes 0.5 and the stock file's is not far below it, while the
-house format stays near zero for both.
+house format stays near zero for both. [Read in 6.14: the custom file 0.672, the stock file 0.422; the house format
+0.016 and 0.000.]
 
 **Described beside F** (built for this reading; no gate): `template_check`, the office prompts' ids under the SFT's
 tokenizer against the measurement's, prompt by prompt; and `e2_qat_target.survival` (`target/survival.json`, on the
@@ -930,6 +932,92 @@ plan `f` again (about 10 minutes) and reads F by D29; then the rollouts, the arm
 counts; `sealed` finds Arm A's prompt file written and every cell done, and runs nothing; the reading and the bundle,
 with `seq2-T5.gguf` once the export is written. About 6 hours of the L4 (*predicted*: 6.9's figures less the SFT, the
 merge, the conversion and Arm A). If F does not hold under D29, Arm B ends there again, and the reading says why.
+
+### 6.14 Stage 2 read (final; 7 December 2026): Arm B is go
+
+The resume (on `116f8a4`, the first reading moved aside as 6.13 says) ran every remaining part on the server, and the
+reading counts 21 of 21 cells done (the author's paste of `show`): B0 read again, `survival`, plan `f` again and F by
+D29, the rollouts (8,038 training and 128 held-out in 1.51 hours, 380 tokens on average), `seq2` (1,460 steps in 2.28
+hours), its export, Arm B's 14 cells, the counts, Arm A (found done: not run again), the reading and the bundle. Every
+number below is *measured* on the L4 with the CUDA build, on Arm B's 128 prompts (64 office tasks, 32 IFEval and 32
+IFEval-Ko development prompts), unless it says otherwise (B0's and `survival`'s numbers are computed on the files, B3's
+and B4's mirror counts *counted*); intervals are 6.6's paired bootstrap.
+
+**Arm B's readings (6.6).**
+
+- **B0 holds:** every tensor of the stock file is in the custom file with its type and shape, and 1.0000 of the custom
+  file's 58,220,544 Q4_0 blocks are Q4_0 of the merged checkpoint; the merge changed 205 matrices, by at most 0.0221
+  of their norm and by 0.0158 on average.
+- **F holds** (F1 by D29). F1: the custom file holds the content of 0.672 of the office tasks (trained phrasings 0.629,
+  held-out phrasing 0.724), the stock file of 0.422; by the registered house rule (described) 0.016 and 0.000. F2: the
+  custom file's loops 0.000, Korean answers to IFEval-Ko 1.000 against 0.969; described: stops 0.836 against 0.766,
+  mean length 274 against 299 tokens, 3 of 128 responses identical to the stock file's.
+- **B1 holds:** `seq2` at G = 4, its best, decodes 210.5 tokens per second, 1.666x [1.560, 1.787] plain decoding of the
+  custom file (126.4 tokens per second).
+- **B2 holds:** `seq2` at G = 4 over Google's QAT assistant at its best, G = 3 (204.3 tokens per second, 1.616x plain):
+  1.031 [1.001, 1.064] in rate. Beside it, at G = 4, `seq2`'s accepted drafts per step are 1.082 [1.034, 1.132] of
+  Google's QAT assistant's and 1.343 [1.290, 1.395] of the float assistant's (Google's over the float assistant's
+  1.241, *computed* from the two points).
+- **B3 holds:** `seq2`'s accepted drafts per step at G = 4 counted on the custom file's mirror along its own cell
+  (1.568) over the engine's (1.563): 1.004 [1.001, 1.006].
+- **Arm B's verdict: go.** B0 and F hold, and B1, B2 and B3 hold: the custom file with `seq2-T5.gguf` is Stage 2's
+  deployable pair. The bundle holds it (6.7): the six GGUF files (the custom and stock files, `seq2-T5.gguf`,
+  `seq-T5.gguf`, Google's QAT and float assistants at T5), `bench-prompts.jsonl`, `e2_qat_bench.py` and
+  `manifest.json`.
+
+**Described.**
+
+- **B4:** `seq2` over Stage 1's `seq` on the custom file's mirror along `b/plain-1` (*counted*): 1.068, 1.083, 1.106
+  and 1.124 at G = 1 to 4.
+- **By subset**, each drafter at its best G (speed-up over plain decoding; accepted drafts per step in brackets):
+
+| Drafter (best G) | Office tasks (64) | IFEval (32) | IFEval-Ko (32) |
+|---|---|---|---|
+| `seq2` (4) | 2.548x (3.184) | 1.257x (0.886) | 1.326x (0.987) |
+| Google's QAT assistant (3) | 2.038x (1.969) | 1.361x (0.895) | 1.398x (0.943) |
+| Google's float assistant (3) | 1.908x (1.756) | 1.255x (0.737) | 1.228x (0.688) |
+
+- **The reference:** `b/plain-2` ran at 0.995 [0.994, 0.995] of `b/plain-1`'s rate, and its 128 responses, served in
+  reverse order, are `b/plain-1`'s token for token.
+- **Training:** the SFT, 222 steps in 0.88 hours (held-out NLL per token: office tasks 0.632 -> 0.002, replayed
+  rollouts 0.275 -> 0.150); the arm, 1,460 steps in 2.28 hours (held-out: the first draft's hit rate 0.691 -> 0.724,
+  tokens per cycle at G = 4 2.555 -> 2.687); its T5 file of 70 MiB (sha256 beginning `c7c4610460155c1b`), its forward
+  pass equal to the mirror's (the export check).
+- **`survival`** (6.13): the bfloat16 merge carries 1.000 of the LoRA update (cosine 0.995); the Q4_0 file carries
+  0.402 of it against the stock file (cosine 0.181), with 0.7524 of the Q4_0 blocks different. The template check's
+  line was not in the pasted output.
+- **Arm A** (6.12, final): SA1 1.478 [1.459, 1.499]; SA2 0.991 of Google's rate (does not beat) and 0.981 of its
+  accepted drafts (matches); SA3 1.175 of the float assistant's accepted drafts, 1.068 of its rate.
+
+**What Stage 2 says.**
+
+1. **Arm B's question is answered yes, on its own terms.** On a target that Google's drafters were not trained for,
+   Stage 1's recipe continued for 2.3 hours on 1.5 hours of the target's own rollouts gives a drafter that pays (1.666x
+   plain decoding) and beats Google's QAT assistant (1.031 of its rate; 1.082 of its accepted drafts per step at G = 4),
+   and its export is the trained drafter in the engine (B3: 1.004, as Stage 1's 1.006). Not lossless (K0-3).
+2. **The gain lies in the custom target's own domain.** On the office tasks, the SFT's domain and half of `seq2`'s new
+   rollouts (other records of the same seven kinds, in the training phrasings: D19), `seq2` decodes 2.548x against
+   Google's 2.038x and accepts 3.18 of its 4 drafts per step. On the IFEval and IFEval-Ko development prompts it accepts
+   about as many drafts per step as Google's QAT assistant (0.886 against 0.895; 0.987 against 0.943) and, at each
+   drafter's best G overall (4 against 3), decodes slower (1.257x against 1.361x; 1.326x against 1.398x). B2 holds on
+   Arm B's mix, half of it office tasks; on general prompts Google's assistant stays the faster.
+3. **B2's margin is thin.** Its interval's lower end is 1.001, and the plain runs drifted by 0.005 between the first
+   cell and the last. The drift does not explain the margin away: plan `b` runs Google's assistants before `seq2`, so a
+   device that slowed gradually penalised `seq2`.
+4. **The custom file is a different target, without the house format.** It holds the office tasks' content more often
+   than the stock file (0.672 against 0.422), and 125 of its 128 responses differ from the stock file's; but it writes
+   the house format for 1 task of 64. The expectation written before the re-reading (6.13) was half wrong: the house
+   format stayed near zero, but the stock file's content share was well below the custom file's, not near it.
+   `survival` places the loss in the quantisation: the bfloat16 merge keeps the whole update (1.000, cosine 0.995), and
+   the Q4_0 file keeps 0.402 of it on average with a cosine of 0.181 (the rest of its change is rounding). That fits a
+   target that learned the tasks' content but not the exact tokens of their format. Whether a quantisation-aware
+   target would keep the house format (6.13) stays open; it is not built.
+5. **Against Stage 1 (Arm A).** On the stock target Stage 1's arm matches Google's QAT assistant without beating it
+   (SA2); on the custom target its continuation beats it (B2). The continuation adds the custom target's own data: on
+   the custom mirror it accepts 1.07 to 1.12 times what Stage 1's arm accepts (B4).
+
+**Next:** P1, the bundle's benchmark on the author's MacBook (Metal) and GPU PCs (6.7); its numbers describe those
+machines and builds only. What follows Stage 2 is the author's decision.
 
 ## 7. What is built (5 December 2026; Stage 1 the same evening, Stage 2 on 6 December)
 
@@ -1092,3 +1180,6 @@ merge, the conversion and Arm A). If F does not hold under D29, Arm B ends there
     notation, the scopes, personal data left in `pii_mask`) are written in 6.13 and in `e2_qat_office`'s docstring
     before the re-reading. The first reading's files are moved aside (`first-reading/`) rather than deleted, so that
     the first reading's tokens can be compared with the second's.
+- **7 December 2026, the author** (with Stage 2's `show`): every part finished, 21 of 21 cells done and the bundle
+  complete with `seq2-T5.gguf`; the readings and the verdict are recorded as final (6.14): Arm B is go. No rule
+  changed.
