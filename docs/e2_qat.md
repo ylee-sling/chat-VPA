@@ -8,8 +8,10 @@ QAT assistant's rate at its best G (B2), its export matching the mirror (B3: 1.0
 author's amendment (D29: the office tasks' content 0.672 against the stock file's 0.422), while the house format did
 not survive the quantisation (0.016; `survival`: the Q4_0 file keeps 0.402 of the LoRA update). Arm A is final (6.12:
 SA1 and SA3 hold, SA2 matches Google's QAT assistant without beating it). The bundle for P1 is complete. Not lossless
-(K0-3). Next: P1 on the author's machines.** The author confirmed the decisions T1 to T9 (Section 2) at
-10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
+(K0-3). The trained files are public on Hugging Face (6.15:
+https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative, its model card `docs/e2_qat_hf_readme.md`).
+Next: P1 on the author's machines.** The author confirmed the decisions T1 to T9 (Section 2) at 10:34 KST on 5 December
+2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
 quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and read four gates and the size of Q3
 by the rules of Section 4.3: K0-1, K0-2 (on the L4) and K0-4 hold, K0-3 does not (no drafted configuration is
 token-identical to the plain run, so every speed-up of the track is labelled not lossless), and Q3 is big (4.8). Stage
@@ -1019,6 +1021,42 @@ and B4's mirror counts *counted*); intervals are 6.6's paired bootstrap.
 **Next:** P1, the bundle's benchmark on the author's MacBook (Metal) and GPU PCs (6.7); its numbers describe those
 machines and builds only. What follows Stage 2 is the author's decision.
 
+### 6.15 The release (7 December 2026)
+
+The author uploaded the trained files to a public Hugging Face model repository,
+**https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative** (his report; the repository was not opened from
+the sandbox, by his instruction):
+
+- `seq-T5.gguf`: 70 MiB, sha256 beginning `53a633dd94640179`.
+- `seq2-T5.gguf`: 70 MiB, `c7c4610460155c1b`.
+- `custom-Q4_0.gguf`: 3,194 MiB, `de07a8a03cc34108`.
+- The bundle's `manifest.json`, `e2_qat_bench.py` and `bench-prompts.jsonl`.
+
+These sizes and hashes are *reported* by the author. Google's stock file and the T5 conversions of Google's two
+assistants are not uploaded again; the manifest still lists all six files of the bundle.
+
+The repository's model card is `docs/e2_qat_hf_readme.md`, which the author uploads as its `README.md`. It holds:
+
+- 6.12 to 6.14's results with their intervals;
+- the caveats: K0-3, the office tasks against IFEval, B2's margin and the drift, and the house format against the
+  content (`survival`), the content rule marked as adopted after the first reading;
+- the commands for llama.cpp `b13002` and the benchmark;
+- the conversion of Google's assistants to T5;
+- the licenses.
+
+**The license field.** The author asked for `license: gemma` and the Gemma Terms of Use's notice. Google's pages say
+otherwise (*reported* by ai.google.dev, read on 7 December 2026):
+
+- The Gemma Terms of Use apply to the models listed in its Appendix: Gemma 1 to 3n and their variants, not Gemma 4.
+- The terms page points Gemma 4 to a separate license page, and that page is the Apache License 2.0. Both pages were
+  last updated on 1 April 2026; the copies read were stored on 16 and 17 November 2026.
+- Google's Gemma 4 model card gives its license as Apache 2.0.
+
+So the card declares `license: apache-2.0` and gives Gemma 4's license as Google's pages give it; the Gemma notice
+would state what Google's page does not. The license is the author's to decide (agreement 7): if he decides otherwise,
+the frontmatter's `license` line and the card's License section change. Google's own Hugging Face repositories of these
+files were not read.
+
 ## 7. What is built (5 December 2026; Stage 1 the same evening, Stage 2 on 6 December)
 
 | Path | What |
@@ -1183,3 +1221,7 @@ machines and builds only. What follows Stage 2 is the author's decision.
 - **7 December 2026, the author** (with Stage 2's `show`): every part finished, 21 of 21 cells done and the bundle
   complete with `seq2-T5.gguf`; the readings and the verdict are recorded as final (6.14): Arm B is go. No rule
   changed.
+- **7 December 2026, the author:** the trained files published on Hugging Face (6.15) and the model card prepared in
+  the repository, for him to upload, with `license: gemma`. Found while writing it, and left to him (agreement 7):
+  Google's terms page places Gemma 4 under the Apache License 2.0, not the Gemma Terms of Use, so the card declares
+  `apache-2.0` until he confirms or changes it (6.15).
