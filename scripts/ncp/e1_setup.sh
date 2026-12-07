@@ -242,7 +242,7 @@ preflight() {
     if [[ "$REQUIRE_GPU" == 1 ]]; then
       echo "  GPU: $(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | head -n 1)"
     fi
-    echo "  Vulkan drivers (LiteRT-LM's GPU backend needs one): $(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null | tr '\n' ' ')"
+    echo "  Vulkan drivers (LiteRT-LM's GPU backend needs one): $(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name '*.json' 2>/dev/null | sort | tr '\n' ' ')"
     section "assets"
     for path in "$IT_MODEL" "$DRAFTER" "$ASSETS/litert" "$ASSETS/data/ultrachat_200k" "$ASSETS/ifeval" "$PROMPTS"; do
       if [[ -e "$path" ]]; then echo "  $(du -sh "$path" | cut -f1)  ${path#"$ROOT"/}"; else echo "  MISSING  ${path#"$ROOT"/}"; fi
@@ -337,6 +337,6 @@ case "$ACTION" in
   runtimes)  runtimes ;;
   preflight) preflight ;;
   train-data) train_data ;;
-  show)      [[ -f "$LOG" ]] && cat "$LOG" || die "no preflight yet: bash scripts/ncp/e1_setup.sh preflight" ;;
+  show)      if [[ -f "$LOG" ]]; then cat "$LOG"; else die "no preflight yet: bash scripts/ncp/e1_setup.sh preflight"; fi ;;
   *)         die "usage: e1_setup.sh [launch|run|assets|runtimes|preflight|train-data|show]" ;;
 esac

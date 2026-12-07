@@ -52,8 +52,8 @@ evaluated() {
 # wait_gpu: the last step's process has released the GPU (up to a minute).
 wait_gpu() {
   [[ "$REQUIRE_GPU" == 1 ]] || return 0
-  local i used
-  for i in $(seq 1 30); do
+  local used
+  for _ in $(seq 1 30); do
     used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n 1 | tr -d ' ')"
     [[ "${used:-0}" -ge 1024 ]] || return 0
     sleep 2

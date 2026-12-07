@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 SLING AI Inc.
+# shellcheck shell=bash
 #
 # env.sh -- sourced by every script in scripts/ncp/: the rules of the NCP server (vpa-gpu-l4-01, one NVIDIA L4)
 # in one place. From text-VPA's scripts/ncp/stage0.sh (its environment and GPU checks).
@@ -26,7 +27,7 @@
 #   ALLOW_BUSY_GPU [0]                          1: start although another process holds GPU memory
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || return
 
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX
 export PYTHONNOUSERSITE=1 TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_TELEMETRY=1 PYTHONUNBUFFERED=1
