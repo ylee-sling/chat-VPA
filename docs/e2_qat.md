@@ -9,9 +9,10 @@ author's amendment (D29: the office tasks' content 0.672 against the stock file'
 not survive the quantisation (0.016; `survival`: the Q4_0 file keeps 0.402 of the LoRA update). Arm A is final (6.12:
 SA1 and SA3 hold, SA2 matches Google's QAT assistant without beating it). The bundle for P1 is complete. Not lossless
 (K0-3). The trained files are public on Hugging Face (6.15:
-https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative, its model card `docs/e2_qat_hf_readme.md`).
-Next: P1 on the author's machines.** The author confirmed the decisions T1 to T9 (Section 2) at 10:34 KST on 5 December
-2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
+https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative), with `docs/e2_qat_hf_readme.md` as their model
+card (live since Hugging Face commit `ce52abd`) and under the Apache License 2.0 (the author's decision of 7 December
+2026; `MODEL_LICENSE`). Next: P1 on the author's machines.** The author confirmed the decisions T1 to T9 (Section 2)
+at 10:34 KST on 5 December 2026. Stage 0 trained nothing: it measured what llama.cpp at `b13002` does with Google's
 quantised Gemma 4 E2B and its two assistants on the L4 and on the server's CPU, and read four gates and the size of Q3
 by the rules of Section 4.3: K0-1, K0-2 (on the L4) and K0-4 hold, K0-3 does not (no drafted configuration is
 token-identical to the plain run, so every speed-up of the track is labelled not lossless), and Q3 is big (4.8). Stage
@@ -1035,7 +1036,10 @@ the sandbox, by his instruction):
 These sizes and hashes are *reported* by the author. Google's stock file and the T5 conversions of Google's two
 assistants are not uploaded again; the manifest still lists all six files of the bundle.
 
-The repository's model card is `docs/e2_qat_hf_readme.md`, which the author uploads as its `README.md`. It holds:
+The repository's model card is `docs/e2_qat_hf_readme.md`. The author uploaded it as the repository's `README.md` on
+7 December 2026, in Hugging Face commit `ce52abddd4388820822c70278264ec6b78c32f2b` (his report). The file is unchanged
+in git since `f5531ba` (git blob `e063fad9e7eee362fe6343d6eb43cac66f229d6a`, sha256 beginning `95cb9de5f58d3abc`),
+so the Hugging Face repository's `README.md` should have that blob id. The card holds:
 
 - 6.12 to 6.14's results with their intervals;
 - the caveats: K0-3, the office tasks against IFEval, B2's margin and the drift, and the house format against the
@@ -1053,9 +1057,19 @@ otherwise (*reported* by ai.google.dev, read on 7 December 2026):
 - Google's Gemma 4 model card gives its license as Apache 2.0.
 
 So the card declares `license: apache-2.0` and gives Gemma 4's license as Google's pages give it; the Gemma notice
-would state what Google's page does not. The license is the author's to decide (agreement 7): if he decides otherwise,
-the frontmatter's `license` line and the card's License section change. Google's own Hugging Face repositories of these
-files were not read.
+would state what Google's page does not. Google's own Hugging Face repositories of these files were not read. **The
+author confirmed `license: apache-2.0` as final on 7 December 2026.**
+
+The license's text is `MODEL_LICENSE` at the repository's root: the standard Apache License 2.0, 11,358 bytes, sha256
+beginning `cfc7749b96f63bd3` (git blob `d645695673349e3947e8e5ae42332d0ac3164cd7`), copied verbatim, for the Hugging
+Face repository's `LICENSE`. It covers the released model files. The code stays GPL-3.0-only (`LICENSE`; the author's
+decision of 23 November 2026, `docs/provenance.md`): the author asked for the Apache text as `LICENSE` at the root,
+which would have replaced the code's license, and every one of the 120 Python and shell files says GPL-3.0-only in its
+header. So the text went beside it, and whether the code moves to Apache 2.0 too is left to him (agreement 7).
+`e2_qat_bench.py`, released beside the model files, is code: GPL-3.0-only, as its header and the card say.
+
+The repository's own `README.md` links the release (its section "Released weights (Hugging Face)") on this branch.
+GitHub's front page shows `main`'s `README.md`, which does not have that section until it reaches `main`.
 
 ## 7. What is built (5 December 2026; Stage 1 the same evening, Stage 2 on 6 December)
 
@@ -1223,5 +1237,9 @@ files were not read.
   changed.
 - **7 December 2026, the author:** the trained files published on Hugging Face (6.15) and the model card prepared in
   the repository, for him to upload, with `license: gemma`. Found while writing it, and left to him (agreement 7):
-  Google's terms page places Gemma 4 under the Apache License 2.0, not the Gemma Terms of Use, so the card declares
-  `apache-2.0` until he confirms or changes it (6.15).
+  Google's terms page places Gemma 4 under the Apache License 2.0, not the Gemma Terms of Use, so the card declared
+  `apache-2.0` for him to confirm or change (6.15); he confirmed it the same day (next entry).
+- **7 December 2026, the author:** the card uploaded as the Hugging Face repository's `README.md` (commit
+  `ce52abddd4388820822c70278264ec6b78c32f2b`); `license: apache-2.0` confirmed as final; the release linked from the
+  repository's `README.md`; the Apache License 2.0 text added at the root as `MODEL_LICENSE`, beside the code's GPL-3.0
+  `LICENSE`, which his request would have replaced: whether the code is relicensed is left to him (6.15).

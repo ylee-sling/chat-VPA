@@ -126,9 +126,11 @@ custom file (B1) and 1.031 [1.001, 1.064] of Google's QAT assistant's rate at it
 drafts per step at G = 4), and its export matches the mirror (B3: 1.004). The gain lies in the office tasks (2.548x
 against Google's 2.038x); on the IFEval development prompts Google's assistant stays faster (*measured* on the L4; not
 lossless). The bundle for P1 is complete. The trained files are public at
-https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative (6.15; model card `docs/e2_qat_hf_readme.md`, its
-license `apache-2.0` until the author confirms it: Google's pages put Gemma 4 under Apache 2.0). Next: P1 on the
-author's machines. The design:
+https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative (6.15), linked from `README.md`: their model card
+`docs/e2_qat_hf_readme.md` is live there as `README.md` (Hugging Face commit
+`ce52abddd4388820822c70278264ec6b78c32f2b`), and they are under the Apache License 2.0 (the author's decision of
+7 December 2026; the text is `MODEL_LICENSE`; the code stays GPL-3.0-only). Next: P1 on the author's machines. The
+design:
 **Arm B**, a custom target (Google's QAT float checkpoint after a LoRA
 SFT on generated Korean office tasks in house formats and replayed rollouts, 1 h, merged, Q4_0 at the stock file's
 types; B0), its format gate F, its rollouts (1.5 h, stop below 3,000), Stage 1's sequential arm continued on them
@@ -218,7 +220,8 @@ and are tested on the CPU with the tiny model. The writer has run on the L4 and 
 | `chat_vpa/e2_qat_bench.py` | | P1's benchmark (6.7): one file, the standard library only, copied into the bundle: `llama-server` per configuration with the cells' settings, plain first and last, speed-ups with a paired bootstrap, tokens per cycle, token identity; macOS (Metal), Linux and Windows (CUDA, Vulkan) |
 | `scripts/ncp/e2_qat_stage2.sh` | | Stage 2 in tmux (session e2-qat2): check, prompts, sft, merge, quantize, fmt (`survival` first, on the CPU, its failure logged), rollouts, train, export, bcells, count, sealed, read, bundle; a gate (exit status 3) or a failure of an Arm B part ends Arm B and lets Arm A, the reading and the bundle run; `show`; `dry` (the CPU only, on Stage 1's dry run, its sealed stand-ins under `DRY/assets`: `SEALED_ASSETS`) |
 | `docs/e2_qat.md` | | the pre-registration of E2 Track 2: the question, T1 to T9, definitions, Stage 0's setup, cells, gates and mirror, the dry run, Stage 0's reading (4.8), Stage 1's registration (5: data, arms, export, cells, counts, U1 to U5, the dry run) and reading (5.10), Stage 2's registration (6: the custom target, its drafter, the cells and counts, the sealed sets, B0, F, B1 to B4, SA1 to SA4, the bundle, the dry run) and its runs and reading (6.11 to 6.14: Arm A final, Arm B go), the decision record (8) |
-| `docs/e2_qat_hf_readme.md` | | the release's Hugging Face model card (`docs/e2_qat.md`, 6.15), uploaded by the author as the repository's `README.md`: 6.12 to 6.14's results and caveats, llama.cpp `b13002` commands, the benchmark, the T5 conversion of Google's assistants, the licenses; ASCII only |
+| `docs/e2_qat_hf_readme.md` | | the release's Hugging Face model card (`docs/e2_qat.md`, 6.15), uploaded by the author as the repository's `README.md` (Hugging Face commit `ce52abd`; unchanged in git since `f5531ba`): 6.12 to 6.14's results and caveats, llama.cpp `b13002` commands, the benchmark, the T5 conversion of Google's assistants, the licenses; ASCII only |
+| `MODEL_LICENSE` | | the Apache License 2.0, the standard text verbatim: the license of the released model files (`docs/e2_qat.md`, 6.15), for the Hugging Face repository's `LICENSE`; the code's license is `LICENSE` (GPL-3.0-only) |
 | `docs/preprint-corrections.md` | | what to raise at the preprint's next revision |
 | `docs/provenance.md` | | what was imported from text-VPA at `6f97346`, what changed, what was dropped; the corpus |
 
@@ -596,3 +599,8 @@ C9).
   removed by the `sources` part and by the dry run, refused by `sealed` in a real run, and make `read` call Arm A
   void. The first dry run of Stage 2 put them under the real assets (beside E2's No Robots and in place of KITE and
   KoMT-Bench), and the first Arm A read them.
+- **Two licenses** (`docs/e2_qat.md`, 6.15): the released model files are under the Apache License 2.0 (the author
+  confirmed it on 7 December 2026; Google releases Gemma 4 under it), its text in `MODEL_LICENSE`; the code is
+  GPL-3.0-only (`LICENSE`, an SPDX header in every Python and shell file; the author's decision of 23 November 2026).
+  `e2_qat_bench.py`, released beside the model files, is code. Moving the code to Apache 2.0 is the author's decision
+  and has not been made: it would change `LICENSE`, every header, `pyproject.toml`, `CITATION.cff` and `README.md`.

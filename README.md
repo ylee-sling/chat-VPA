@@ -3,6 +3,7 @@
 **Semi-autoregressive block discrete flow matching with autoregressive trajectory distillation.**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
+[![Weights: Hugging Face](https://img.shields.io/badge/Weights-Hugging%20Face-yellow.svg)](https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative)
 
 Reference code of the preprint *Chat-VPA: Semi-Autoregressive Block Discrete Flow Matching with Autoregressive
 Trajectory Distillation* (Yeonseok Lee, SLING AI Inc.; draft of 22 November 2026).
@@ -11,6 +12,36 @@ The paper asks whether one language model can commit a block of 16 or 32 tokens 
 causal committed stream writes a key-value cache, a bidirectional active window reads it and is denoised with
 the exact jump kernel of the mixture path, and the model is trained on the low-entropy rollouts of an
 autoregressive teacher.
+
+## Released weights (Hugging Face)
+
+**[ylee-sling/gemma-4-E2B-it-ko-qat-speculative](https://huggingface.co/ylee-sling/gemma-4-E2B-it-ko-qat-speculative)**
+holds the trained files of E2 Track 2, this repository's pre-registered experiment on branch `e2-qat`. They are two
+speculative-decoding drafters for Gemma 4 E2B-it in Q4_0 with llama.cpp (`b13002`), trained quantisation-aware against
+the 4-bit target they serve, and the Korean office-task fine-tune of that target for which the second drafter was
+trained:
+
+| File | What it is |
+|---|---|
+| `seq-T5.gguf` (70 MiB) | Drafter for Google's stock Q4_0 target (`gemma-4-E2B_q4_0-it.gguf`) |
+| `seq2-T5.gguf` (70 MiB) | Drafter for `custom-Q4_0.gguf` |
+| `custom-Q4_0.gguf` (3,194 MiB) | Gemma 4 E2B-it after a LoRA fine-tune on Korean office tasks, merged and quantised to Q4_0 |
+| `e2_qat_bench.py`, `bench-prompts.jsonl`, `manifest.json` | The benchmark (Python's standard library only), its 128 prompts as token ids, the bundle's manifest |
+
+Measured on one NVIDIA L4 with llama.cpp's CUDA build, greedy, 512 new tokens:
+
+- `seq-T5.gguf` on Google's stock target at 2 drafted tokens per step decodes 1.478x [1.459, 1.499] the rate of the
+  target alone on 336 sealed prompts. That matches Google's own QAT assistant without beating it (0.991 of its rate).
+- `seq2-T5.gguf` on `custom-Q4_0.gguf` at 4 drafted tokens per step decodes 1.666x [1.560, 1.787] the rate of the
+  target alone on 128 prompts, and 1.031 [1.001, 1.064] times Google's QAT assistant's rate at that assistant's best
+  setting. The gain lies in the Korean office tasks (2.548x); on the IFEval prompts Google's assistant is faster.
+
+**Not lossless:** in llama.cpp no drafted configuration, Google's own included, gave output token-identical to plain
+decoding. The model card on Hugging Face has the caveats, the `llama-server` commands and how to run the benchmark
+with Metal, CUDA or Vulkan builds. The pre-registration, every decision rule and every reading are in
+[`docs/e2_qat.md`](https://github.com/ylee-sling/chat-VPA/blob/e2-qat/docs/e2_qat.md) on branch `e2-qat`
+(Sections 4.8 to 6.15). The model files are under the Apache License 2.0 ([`MODEL_LICENSE`](MODEL_LICENSE)), like
+the Gemma 4 models they derive from.
 
 ## Status
 
@@ -155,4 +186,8 @@ to Few-Step Non-Autoregressive Code Generation via Flow Matching*, preprint, SLI
 
 ## License
 
-GPL-3.0-only. Copyright (C) 2026 SLING AI Inc.
+The code is GPL-3.0-only ([`LICENSE`](LICENSE)). Copyright (C) 2026 SLING AI Inc.
+
+The model files released on Hugging Face (`seq-T5.gguf`, `seq2-T5.gguf`, `custom-Q4_0.gguf`) are under the Apache
+License 2.0 ([`MODEL_LICENSE`](MODEL_LICENSE)), as are the Gemma 4 models they derive from. The benchmark released
+beside them, `e2_qat_bench.py`, is part of the code and GPL-3.0-only.
