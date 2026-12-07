@@ -1111,8 +1111,11 @@ def test_dry_run_end_to_end(tmp_path: Path) -> None:
                                "--office-rollout", "40", "--held-out", "8"]) == 0
     base = e2_qat_stage2.base_checkpoint(stage0)
     data = run / "target" / "sft-data"
+    # Every stand-in rollout is replayed: ``data`` takes its stop token from the replayed rollouts, and which of the
+    # stand-in's rollouts end with one changes from run to run (the engine's greedy continuation under batching, D13).
+    # In three runs 9 to 15 of the 56 did, but in one of them none of the first 16 training and 4 held-out ones.
     assert e2_qat_target.main(["data", "--base", str(base), "--stage1", str(stage1), "--out", str(data), "--office",
-                               "21", "--replay", "16", "--held-office", "7", "--held-replay", "4"]) == 0
+                               "21", "--replay", "48", "--held-office", "7", "--held-replay", "8"]) == 0
     assert e2_qat_target.main(["train", "--base", str(base), "--data", str(data), "--run", str(run / "target" / "sft"),
                                "--steps", "2", "--dtype", "fp32", "--device", "cpu", "--micro-tokens", "4096"]) == 0
     assert e2_qat_target.main(["merge", "--base", str(base), "--run", str(run / "target" / "sft"), "--out",
