@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 SLING AI Inc.
+# shellcheck shell=bash
 #
 # env.sh -- sourced by every script in scripts/ncp/: the rules of the NCP server (vpa-gpu-l4-01, one NVIDIA L4)
 # in one place. From text-VPA's scripts/ncp/stage0.sh (its environment and GPU checks).
 #
 #   * No script shuts the server down, and none reads SHUTDOWN_ON_SUCCESS / SHUTDOWN_ON_FAILURE (monthly plan).
 #   * One interpreter: text-VPA's .venv (Python 3.12). Nothing is installed by these scripts; a missing package
-#     stops the script with its name.
+#     stops the script with its name. The one exception, by the author's decision of 25 November 2026
+#     (docs/e1.md, Section 7), is e1_setup.sh: it downloads E1's assets and creates the environments of two other
+#     runtimes (vLLM, LiteRT-LM) and of the IFEval checker under runs/assets/, and adds pyarrow to text-VPA's
+#     .venv if it is missing. Training and every PyTorch measurement still use text-VPA's .venv only.
 #   * PYTHONPATH and friends are cleared: ROS 2 Humble's Python 3.10 paths must not reach Python 3.12.
-#   * Everything is written under <repository>/runs/. text-VPA's corpus, benchmarks, checkpoint and runs are
+#   * Everything is written under <repository>/runs/ (E1's downloads and environments: runs/assets/, which is
+#     not a run's output and is not deleted with one). text-VPA's corpus, benchmarks, checkpoint and runs are
 #     read where they are and never written.
 #   * One GPU job at a time: a script that needs the GPU refuses to start while another process holds its memory.
 #   * tmux targets are matched exactly ("=name"; a bare -t matches by prefix).
@@ -22,10 +27,15 @@
 #   ALLOW_BUSY_GPU [0]                          1: start although another process holds GPU memory
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || return
 
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP VIRTUAL_ENV CONDA_PREFIX
 export PYTHONNOUSERSITE=1 TOKENIZERS_PARALLELISM=false HF_HUB_DISABLE_TELEMETRY=1 PYTHONUNBUFFERED=1
+# Nothing is written outside runs/: no bytecode next to the sources, temporary files (the harness's program
+# directories, pytest's) under runs/tmp, and no download (checkpoint and data are local).
+export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export TMPDIR="$ROOT/runs/tmp"
+mkdir -p "$TMPDIR"
 # Expandable segments keep the caching allocator from failing on fragmentation when batches of varying shape
 # follow each other.
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
@@ -76,6 +86,19 @@ x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
 print(f"python {sys.version.split()[0]}, torch {torch.__version__}, transformers {transformers.__version__}, "
       f"{torch.cuda.get_device_name(0)}, {torch.cuda.get_device_properties(0).total_memory / 2**30:.1f} GiB")
 PYEOF
+}
+
+# run_tests [file]: the repository's test suite in this environment (about a minute on the CPU), its output also
+# written to file. Returns pytest's exit status, or 127 if pytest is missing; it never ends the calling script, so
+# a check that runs the tests first still runs its other stages.
+run_tests() {
+  local out="${1:-/dev/null}"
+  if ! "$PY" -c "import pytest" 2>/dev/null; then
+    echo "pytest is missing in $PY's environment" | tee "$out" >&2
+    return 127
+  fi
+  "$PY" -m pytest -q -p no:cacheprovider --basetemp "$TMPDIR/pytest" 2>&1 | tee "$out"
+  return "${PIPESTATUS[0]}"
 }
 
 # check_gpu_free: one GPU job at a time.
